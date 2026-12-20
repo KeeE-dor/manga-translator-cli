@@ -742,7 +742,12 @@ def serve_config_ui(
 ) -> None:
     """Start a local HTTP server hosting the visual config editor until Ctrl+C."""
     root = repo_root if repo_root is not None else find_repo_root()
-    server = ThreadingHTTPServer(("127.0.0.1", int(port)), _make_handler(root))
+    handler_cls = _make_handler(root)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", int(port)), handler_cls)
+    except OSError as exc:
+        print(f"端口 {port} 不可用（{exc}），自动切换到空闲端口...")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"manga-translator-cli 可视化调参面板已启动：{url}")
