@@ -430,6 +430,80 @@ def _check_active_config_deps(root: Optional[Path], cli_cfg: dict[str, Any]) -> 
     details["font_family"] = font_family or None
     if root is not None and not font_family:
         warnings.append("render.font_family is empty (will fall back to default/system font)")
+    elif root is not None and font_family:
+        font_found = False
+        font_dirs: list[Path] = [root / "fonts"]
+        if sys.platform == "win32":
+            win_dir = os.environ.get("WINDIR") or r"C:\Windows"
+            font_dirs.append(Path(win_dir) / "Fonts")
+            local_app = os.environ.get("LOCALAPPDATA")
+            if local_app:
+                font_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+        else:
+            font_dirs.extend([Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path.home() / ".local" / "share" / "fonts"])
+
+        target_low = font_family.lower()
+        target_compact = target_low.replace(" ", "").replace("_", "").replace("-", "")
+        font_exts = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
+        for fdir in font_dirs:
+            if not fdir.is_dir():
+                continue
+            try:
+                for p in fdir.rglob("*"):
+                    if p.suffix.lower() not in font_exts:
+                        continue
+                    stem_low = p.stem.lower()
+                    stem_compact = stem_low.replace(" ", "").replace("_", "").replace("-", "")
+                    if target_low in stem_low or target_compact in stem_compact:
+                        font_found = True
+                        break
+            except OSError:
+                continue
+            if font_found:
+                break
+        if not font_found and sys.platform == "win32":
+            try:
+                import winreg
+
+                for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    try:
+                        with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as reg_key:
+                            idx = 0
+                            while True:
+                                try:
+                                    reg_name, reg_val, _ = winreg.EnumValue(reg_key, idx)
+                                except OSError:
+                                    break
+                                idx += 1
+                                for candidate in (str(reg_name), str(reg_val)):
+                                    c_low = candidate.lower()
+                                    c_compact = c_low.replace(" ", "").replace("_", "").replace("-", "")
+                                    if target_low in c_low or target_compact in c_compact:
+                                        font_found = True
+                                        break
+                                if font_found:
+                                    break
+                    except OSError:
+                        continue
+                    if font_found:
+                        break
+            except Exception:
+                pass
+        if not font_found and (root / "fonts").is_dir():
+            try:
+                from cli_anything.manga_translator.core.config_ui import list_local_fonts
+
+                local_families = {str(f).lower() for f in list_local_fonts(root)}
+                if target_low in local_families:
+                    font_found = True
+            except Exception:
+                pass
+        details["font_found"] = font_found
+        if not font_found:
+            warnings.append(
+                f"render.font_family={font_family!r} not found in fonts/ or system font directories (may fall back to system default)"
+            )
+            hints.append(f"Place {font_family} (.ttf/.otf) into {root / 'fonts'} or switch render.font_family.")
 
     if errors:
         return _make_check(

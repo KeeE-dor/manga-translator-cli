@@ -20,41 +20,15 @@ _VALID_STAGES = frozenset({"extract", "inpaint", "render", "translate_builtin"})
 
 _WORKER_JSON_PREFIX = "__MT_WORKER_JSON__:"
 
-_PERSISTENT_WORKER_SCRIPT = r'''# -*- coding: utf-8 -*-
-"""Persistent single-process GPU worker for MangaTranslator extract/inpaint/render."""
-
-import asyncio
-import json
-import logging
-import os
-import sys
-import time
-import traceback
-from pathlib import Path
-
-_REAL_STDOUT = sys.stdout
-_JSON_PREFIX = "__MT_WORKER_JSON__:"
-
-
+_SHARED_WORKER_HELPERS = r'''
 def _deep_merge(base: dict, override: dict) -> dict:
-    result = dict(base or {})
+    result = copy.deepcopy(base or {})
     for key, value in (override or {}).items():
         if isinstance(value, dict) and isinstance(result.get(key), dict):
             result[key] = _deep_merge(result[key], value)
         else:
-            result[key] = value
+            result[key] = copy.deepcopy(value)
     return result
-
-
-def _configure_stderr_logging() -> None:
-    sys.stdout = sys.stderr
-    root_logger = logging.getLogger()
-    root_logger.handlers.clear()
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    root_logger.addHandler(handler)
-    root_logger.setLevel(logging.INFO)
-    logging.getLogger("manga_translator").setLevel(logging.INFO)
 
 
 def _clear_workflow_flags(cli_cfg: dict) -> None:
@@ -188,7 +162,35 @@ def _load_or_build_raw_mask(img_path: str, img_rgb, loaded_regions, loaded_mask)
     except Exception:
         pass
     return loaded_mask
+'''
 
+_PERSISTENT_WORKER_SCRIPT = r'''# -*- coding: utf-8 -*-
+"""Persistent single-process GPU worker for MangaTranslator extract/inpaint/render."""
+
+import asyncio
+import copy
+import json
+import logging
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+_REAL_STDOUT = sys.stdout
+_JSON_PREFIX = "__MT_WORKER_JSON__:"
+
+
+def _configure_stderr_logging() -> None:
+    sys.stdout = sys.stderr
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    root_logger.addHandler(handler)
+    root_logger.setLevel(logging.INFO)
+    logging.getLogger("manga_translator").setLevel(logging.INFO)
+''' + _SHARED_WORKER_HELPERS + r'''
 
 def _emit_json(payload: dict) -> None:
     line = json.dumps(payload, ensure_ascii=False)
@@ -759,16 +761,6 @@ import traceback
 from pathlib import Path
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
-    result = copy.deepcopy(base)
-    for key, value in (override or {}).items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = copy.deepcopy(value)
-    return result
-
-
 def _configure_logging(log_file: Path) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_handle = open(log_file, "a", encoding="utf-8", buffering=1)
@@ -783,83 +775,6 @@ def _configure_logging(log_file: Path) -> None:
     logging.getLogger("manga_translator").setLevel(logging.INFO)
 
 
-def _clear_workflow_flags(cli_cfg: dict) -> None:
-    for flag in (
-        "load_text",
-        "translate_json_only",
-        "template",
-        "generate_and_export",
-        "colorize_only",
-        "upscale_only",
-        "inpaint_only",
-        "replace_translation",
-        "export_from_local_json",
-    ):
-        cli_cfg[flag] = False
-
-
-def _load_config_dict(repo_root: Path, overrides: dict) -> dict:
-    config_path = repo_root / "config" / "config.json"
-    if not config_path.is_file():
-        config_path = repo_root / "config" / "config-example.json"
-    base_cfg = {}
-    if config_path.is_file():
-        with open(config_path, "r", encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            base_cfg = loaded
-    merged = _deep_merge(base_cfg, overrides)
-    explicit_verbose = isinstance(overrides, dict) and isinstance(overrides.get("cli"), dict) and "verbose" in overrides["cli"]
-    if not explicit_verbose:
-        merged.setdefault("cli", {})
-        if isinstance(merged["cli"], dict):
-            merged["cli"]["verbose"] = False
-    return merged
-
-
-def _build_translator_config(cfg_dict: dict):
-    from manga_translator.config import Config
-
-    allowed_keys = {
-        "render",
-        "upscale",
-        "translator",
-        "detector",
-        "colorizer",
-        "inpainter",
-        "ocr",
-        "cli",
-        "force_simple_sort",
-        "kernel_size",
-        "mask_dilation_offset",
-        "use_custom_api_params",
-    }
-    filtered = {k: v for k, v in cfg_dict.items() if k in allowed_keys}
-    return Config.model_validate(filtered)
-
-
-def _decode_mask_from_json(json_path: Path):
-    import cv2
-    import numpy as np
-
-    with open(json_path, "r", encoding="utf-8") as handle:
-        data = json.load(handle)
-    if not isinstance(data, dict) or not data:
-        return None
-    entry = next(iter(data.values()))
-    if not isinstance(entry, dict):
-        return None
-    mask_raw_data = entry.get("mask_raw")
-    if isinstance(mask_raw_data, str) and mask_raw_data:
-        img_bytes = base64.b64decode(mask_raw_data)
-        arr = np.frombuffer(img_bytes, dtype=np.uint8)
-        mask = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
-        return mask
-    if isinstance(mask_raw_data, list) and mask_raw_data:
-        return np.array(mask_raw_data, dtype=np.uint8)
-    return None
-
-
 def _has_original_txt(image_path: str) -> list[str]:
     import glob as _glob
     p = Path(image_path)
@@ -867,61 +782,7 @@ def _has_original_txt(image_path: str) -> list[str]:
     if not originals_dir.is_dir():
         return []
     return [str(hit) for hit in sorted(originals_dir.glob(f"{_glob.escape(p.stem)}_original.*")) if hit.is_file()]
-
-
-def _raw_mask_sidecar_path(img_path: str) -> Path:
-    p = Path(img_path).resolve()
-    return p.parent / "manga_translator_work" / "masks" / f"{p.stem}_mask_raw.png"
-
-
-def _save_raw_mask_sidecar(img_path: str, mask_raw) -> None:
-    if mask_raw is None:
-        return
-    try:
-        import cv2
-        import numpy as np
-
-        arr = np.asarray(mask_raw, dtype=np.uint8)
-        if arr.ndim == 3:
-            arr = arr[:, :, 0]
-        out_path = _raw_mask_sidecar_path(img_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        ok, buf = cv2.imencode(".png", arr)
-        if ok:
-            out_path.write_bytes(buf.tobytes())
-    except Exception:
-        pass
-
-
-def _load_or_build_raw_mask(img_path: str, img_rgb, loaded_regions, loaded_mask):
-    import cv2
-    import numpy as np
-
-    sidecar = _raw_mask_sidecar_path(img_path)
-    if sidecar.is_file():
-        try:
-            arr = np.frombuffer(sidecar.read_bytes(), dtype=np.uint8)
-            raw = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-            if raw is not None and raw.size > 0:
-                return raw
-        except Exception:
-            pass
-    try:
-        h, w = img_rgb.shape[:2]
-        poly_mask = np.zeros((h, w), dtype=np.uint8)
-        polygons = []
-        for reg in (loaded_regions or []):
-            lines = getattr(reg, "lines", None)
-            if lines is not None:
-                for poly in lines:
-                    polygons.append(np.asarray(poly, dtype=np.int32).reshape((-1, 1, 2)))
-        if polygons:
-            cv2.fillPoly(poly_mask, polygons, 255)
-            return poly_mask
-    except Exception:
-        pass
-    return loaded_mask
-
+''' + _SHARED_WORKER_HELPERS + r'''
 
 async def _run_stage(payload: dict) -> dict:
     repo_root = Path(payload["repo_root"])

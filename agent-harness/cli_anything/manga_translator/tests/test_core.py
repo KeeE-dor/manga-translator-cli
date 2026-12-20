@@ -3370,7 +3370,7 @@ def test_doctor_active_config_deps_checks(tmp_path: Path, monkeypatch) -> None:
     assert "rfdetr" in res_rfdetr["summary"]
     assert "rfdetr==1.7.0" in res_rfdetr["fix_hint"]
 
-    # Valid config passes cleanly
+    # Missing font file reports warn
     cfg_path.write_text(
         json.dumps(
             {
@@ -3380,8 +3380,16 @@ def test_doctor_active_config_deps_checks(tmp_path: Path, monkeypatch) -> None:
         ),
         encoding="utf-8",
     )
+    res_warn = _check_active_config_deps(fake_repo, {"prompt_file": None})
+    assert res_warn["status"] == "warn"
+    assert res_warn["details"]["font_found"] is False
+
+    # Valid config with matching font file passes cleanly
+    (fake_repo / "fonts").mkdir(parents=True, exist_ok=True)
+    (fake_repo / "fonts" / "FZHei-B01.ttf").write_bytes(b"")
     res_ok = _check_active_config_deps(fake_repo, {"prompt_file": None})
     assert res_ok["status"] == "ok"
+    assert res_ok["details"]["font_found"] is True
 
 
 def test_doctor_check_gemlatch_calls_health_with_port_only(monkeypatch) -> None:

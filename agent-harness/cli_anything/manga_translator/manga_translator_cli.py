@@ -709,7 +709,7 @@ def text() -> None:
     "--line-counts/--no-line-counts",
     "include_line_counts",
     default=None,
-    help="Include L<n> line-count hint column (default: follows render.enable_semantic_linebreak).",
+    help="Include L<n> line-count hint column (default: follows render.semantic_linebreak).",
 )
 @click.option("-o", "--output", "output_file", type=click.Path(dir_okay=False), default=None, help="Optional TSV/JSON output path.")
 @_PASS_STATE
