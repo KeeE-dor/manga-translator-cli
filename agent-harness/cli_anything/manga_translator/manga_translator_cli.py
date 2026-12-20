@@ -467,7 +467,7 @@ def config_unset(state: _CliState, key: str) -> None:
 @_PASS_STATE
 @_handle_errors
 def config_cli_show(state: _CliState) -> None:
-    """Show effective global CLI preferences (config/cli_config.json)."""
+    """Show effective global CLI preferences (config/config.json -> agent_cli)."""
     user_path, example_path = get_cli_config_paths()
     cfg = load_cli_config()
     payload = {
@@ -490,7 +490,7 @@ def config_cli_show(state: _CliState) -> None:
 @_PASS_STATE
 @_handle_errors
 def config_cli_set(state: _CliState, key: str, value: str) -> None:
-    """Set one preference in global ``config/cli_config.json``."""
+    """Set one preference in global ``config/config.json`` (``agent_cli`` section)."""
     cfg = load_cli_config()
     parsed = _parse_cli_value(value)
     if key == "via":
@@ -520,14 +520,19 @@ def config_cli_set(state: _CliState, key: str, value: str) -> None:
 @_PASS_STATE
 @_handle_errors
 def config_cli_reset(state: _CliState) -> None:
-    """Reset ``config/cli_config.json`` back to ``cli_config.example.json`` defaults."""
+    """Reset ``agent_cli`` in ``config/config.json`` back to ``config/config-example.json`` defaults."""
     user_path, example_path = get_cli_config_paths()
     base = dict(DEFAULT_CLI_CONFIG)
     if example_path.is_file():
         try:
             loaded = json.loads(example_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                base.update(loaded)
+                if isinstance(loaded.get("agent_cli"), dict):
+                    base.update(loaded["agent_cli"])
+                else:
+                    for k, v in loaded.items():
+                        if k in DEFAULT_CLI_CONFIG:
+                            base[k] = v
         except Exception:
             pass
     if not state.dry_run:

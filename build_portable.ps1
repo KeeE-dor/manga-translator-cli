@@ -269,9 +269,7 @@ $stageConfig = Join-Path $StageApp "config"
 New-Item -ItemType Directory -Path $stageConfig -Force | Out-Null
 
 $configFilesToCopy = @(
-    "config\cli_config.example.json",
-    "config\config-example.json",
-    "config\config\translators.json"
+    "config\config-example.json"
 )
 foreach ($rel in $configFilesToCopy) {
     $src = Join-Path $RepoRoot $rel

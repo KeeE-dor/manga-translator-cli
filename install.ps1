@@ -143,8 +143,12 @@ deps = data.get("project", {}).get("dependencies", [])
 for d in deps:
     print(d)
 '@
-        $DepLines = & $PythonExe -c $DepScript $PyProjectFile
-        if ($LASTEXITCODE -eq 0 -and $DepLines.Count -gt 0) {
+        $prevEapDep = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $DepLines = @(& $PythonExe -c $DepScript $PyProjectFile 2>$null | Where-Object { $_ -and $_.Trim() -ne "" })
+        $depExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEapDep
+        if ($depExit -eq 0 -and $DepLines.Count -gt 0) {
             Invoke-Checked $PythonExe (@("-m", "pip", "install") + $DepLines + $PipIndexArgs)
         }
     }

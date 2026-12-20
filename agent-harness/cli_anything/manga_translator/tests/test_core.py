@@ -3226,3 +3226,45 @@ def test_round1_audit_regressions(tmp_path: Path) -> None:
     assert chk["status"] == "warn"
 
 
+def test_cli_reset_unified_config_does_not_nest_engine_sections(tmp_path: Path, monkeypatch) -> None:
+    from click.testing import CliRunner
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "config" / "config-example.json").write_text(
+        json.dumps(
+            {
+                "detector": {"detector": "default", "detection_size": 2048},
+                "ocr": {"ocr": "48px"},
+                "agent_cli": {"via": "agent", "self_translate": True, "batch_pages": 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (fake_repo / "config" / "config.json").write_text(
+        json.dumps(
+            {
+                "detector": {"detector": "ctd", "detection_size": 1536},
+                "ocr": {"ocr": "hayai_ocr"},
+                "agent_cli": {"via": "gemlatch", "self_translate": False, "batch_pages": 9},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("cli_anything.manga_translator.core.cli_config.find_repo_root", lambda: fake_repo)
+
+    runner = CliRunner()
+    res = runner.invoke(cli_mod.cli, ["--json", "config", "cli-reset"])
+    assert res.exit_code == 0, res.output
+    data = json.loads((fake_repo / "config" / "config.json").read_text(encoding="utf-8"))
+    # Engine sections must be preserved
+    assert data["detector"]["detector"] == "ctd"
+    assert data["ocr"]["ocr"] == "hayai_ocr"
+    # agent_cli must be reset cleanly with NO nested engine keys or nested agent_cli
+    assert data["agent_cli"]["via"] == "agent"
+    assert data["agent_cli"]["batch_pages"] == 5
+    assert "detector" not in data["agent_cli"]
+    assert "ocr" not in data["agent_cli"]
+    assert "agent_cli" not in data["agent_cli"]
+
+
