@@ -3433,5 +3433,58 @@ def test_config_ui_post_origin_and_content_length_guards(tmp_path: Path) -> None
         server.server_close()
 
 
+def test_config_ui_rules_load_save_and_regex_validation(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.config_ui import (
+        build_config_ui_schema,
+        load_ui_rules,
+        save_ui_rules,
+    )
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+
+    save_ui_rules(
+        "text_replacements",
+        {"common": [], "horizontal": [], "vertical": [{"pattern": "—", "replace": "│", "regex": False}]},
+        repo_root=fake_repo,
+    )
+    save_ui_rules(
+        "rich_text_rules",
+        {
+            "common": [],
+            "horizontal": [],
+            "vertical": [
+                {
+                    "enabled": True,
+                    "pattern": "[…～]",
+                    "regex": True,
+                    "style": {"transform": {"rotation": -90.0}},
+                    "ruby": "",
+                    "tcy": False,
+                    "comment": "test",
+                }
+            ],
+        },
+        repo_root=fake_repo,
+    )
+
+    loaded = load_ui_rules(repo_root=fake_repo)
+    assert loaded["text_replacements"]["data"]["vertical"][0]["replace"] == "│"
+    assert loaded["rich_text_rules"]["data"]["vertical"][0]["pattern"] == "[…～]"
+
+    schema = build_config_ui_schema(repo_root=fake_repo)
+    sec_ids = [s["id"] for s in schema["sections"]]
+    assert "text_replacements" in sec_ids and "rich_text_rules" in sec_ids
+    assert schema["rules"]["rich_text_rules"]["data"]["vertical"][0]["regex"] is True
+
+    with pytest.raises(ValueError, match="正则"):
+        save_ui_rules(
+            "rich_text_rules",
+            {"common": [], "horizontal": [], "vertical": [{"pattern": "[unclosed", "regex": True}]},
+            repo_root=fake_repo,
+        )
+
+
+
 
 

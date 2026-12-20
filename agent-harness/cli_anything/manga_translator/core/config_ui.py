@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -10,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
+
+import yaml
 
 from cli_anything.manga_translator.core.cli_config import (
     DEFAULT_CLI_CONFIG,
@@ -39,6 +42,8 @@ SECTION_LABELS: dict[str, tuple[str, str]] = {
     "colorizer": ("上色增强 colorizer", "控制黑白漫画上色参数"),
     "cli": ("引擎运行 cli", "控制 GPU、批次、输出格式与导出选项"),
     "root": ("全局杂项 root", "控制全局排序、蒙版膨胀等底层参数"),
+    "text_replacements": ("文本替换规则", "编辑 config/text_replacements.yaml（支持普通/正则替换与竖排标点映射）"),
+    "rich_text_rules": ("富文本/旋转规则", "编辑 config/rich_text_rules.yaml（支持竖排旋转 -90°、纵中横 tcy 等）"),
 }
 
 FIELD_META_ZH: dict[str, tuple[str, str]] = {
@@ -227,7 +232,7 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
             }
         )
 
-    section_order = ["quick", "agent_cli", *SECTIONS, "root"]
+    section_order = ["quick", "agent_cli", *SECTIONS, "root", "text_replacements", "rich_text_rules"]
     sections = [
         {
             "id": sec_id,
@@ -240,6 +245,7 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
 
     full_config = load_engine_config(root)
     full_config["agent_cli"] = load_cli_config(root)
+    rules = load_ui_rules(root)
 
     return {
         "config_path": str(cfg_path),
@@ -248,7 +254,85 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
         "quick_keys": list(QUICK_KEYS),
         "params": params,
         "config": full_config,
+        "rules": rules,
     }
+
+
+def _empty_rules_doc() -> dict[str, list[dict[str, Any]]]:
+    return {"common": [], "horizontal": [], "vertical": []}
+
+
+def _normalize_rules_doc(raw: Any) -> dict[str, list[dict[str, Any]]]:
+    out = _empty_rules_doc()
+    if not isinstance(raw, dict):
+        return out
+    for key in ("common", "horizontal", "vertical"):
+        items = raw.get(key)
+        if isinstance(items, list):
+            out[key] = [dict(item) for item in items if isinstance(item, dict)]
+    return out
+
+
+def load_ui_rules(repo_root: Optional[Path] = None) -> dict[str, Any]:
+    """Load ``config/text_replacements.yaml`` and ``config/rich_text_rules.yaml``."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    cfg_dir = root / "config"
+    result: dict[str, Any] = {}
+    for kind, fname in (
+        ("text_replacements", "text_replacements.yaml"),
+        ("rich_text_rules", "rich_text_rules.yaml"),
+    ):
+        fpath = cfg_dir / fname
+        loaded: Any = None
+        if fpath.is_file():
+            try:
+                loaded = yaml.safe_load(fpath.read_text(encoding="utf-8"))
+            except Exception:
+                loaded = None
+        result[kind] = {
+            "path": str(fpath),
+            "data": _normalize_rules_doc(loaded),
+        }
+    return result
+
+
+def save_ui_rules(
+    kind: str,
+    data: dict[str, Any],
+    repo_root: Optional[Path] = None,
+) -> Path:
+    """Validate and atomically write ``text_replacements.yaml`` or ``rich_text_rules.yaml``."""
+    if kind not in {"text_replacements", "rich_text_rules"}:
+        raise ValueError(f"Unsupported rules kind: {kind!r}")
+    if not isinstance(data, dict):
+        raise ValueError("规则数据必须是对象")
+    normalized = _normalize_rules_doc(data)
+    for group_name, items in normalized.items():
+        for idx, rule in enumerate(items):
+            pattern = str(rule.get("pattern") or "")
+            if rule.get("regex") and pattern:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(f"{group_name}[{idx}] 正则表达式无效 ({pattern!r}): {exc}") from exc
+    root = repo_root if repo_root is not None else find_repo_root()
+    fname = "text_replacements.yaml" if kind == "text_replacements" else "rich_text_rules.yaml"
+    target = root / "config" / fname
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".yaml.tmp")
+    tmp.write_text(
+        yaml.safe_dump(normalized, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    tmp.replace(target)
+    if kind == "rich_text_rules":
+        try:
+            from manga_translator.rendering.rich_text_rules import invalidate_rich_text_rules_cache
+
+            invalidate_rich_text_rules_cache()
+        except Exception:
+            pass
+    return target
 
 
 def apply_config_ui_payload(
@@ -373,6 +457,22 @@ def _make_handler(repo_root: Path):
                         {
                             "ok": True,
                             "config_path": str(saved),
+                            "schema": build_config_ui_schema(repo_root),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/rules":
+                try:
+                    kind = str(body.get("kind") or "")
+                    rules_data = body.get("data")
+                    saved = save_ui_rules(kind, rules_data, repo_root)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "path": str(saved),
                             "schema": build_config_ui_schema(repo_root),
                         }
                     )
@@ -727,6 +827,49 @@ _HTML_TEMPLATE = r"""<!doctype html>
     padding: 40px 0;
     text-align: center;
   }
+  .rule-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .tab-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .rule-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    font-size: 13px;
+  }
+  .rule-table th, .rule-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: middle;
+  }
+  .rule-table th {
+    background: var(--panel-2);
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .rule-table input[type="text"], .rule-table input[type="number"] {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12px;
+    font-family: ui-monospace, Consolas, monospace;
+  }
   @media (max-width: 760px) {
     .layout { flex-direction: column; }
     aside { width: 100%; max-height: 160px; border-right: none; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 4px; }
@@ -778,6 +921,8 @@ const IS_SERVER = EMBEDDED_SCHEMA === null;
 
 let schema = null;
 let workingConfig = {};
+let workingRules = { text_replacements: { common: [], horizontal: [], vertical: [] }, rich_text_rules: { common: [], horizontal: [], vertical: [] } };
+let activeRuleGroup = "vertical";
 let activeSection = "quick";
 let searchTerm = "";
 let onlyModified = false;
@@ -847,13 +992,23 @@ function renderNav() {
   const nav = $("nav");
   nav.innerHTML = "";
   for (const sec of schema.sections) {
-    const items = schema.params.filter((p) =>
-      sec.id === "quick" ? p.quick : p.section === sec.id
-    );
-    const modCount = items.filter((p) => !sameVal(getVal(p.name), p.default)).length;
+    const isRuleSec = sec.id === "text_replacements" || sec.id === "rich_text_rules";
+    let countText = "";
+    let modCount = 0;
+    if (isRuleSec) {
+      const doc = workingRules[sec.id] || { common: [], horizontal: [], vertical: [] };
+      const total = (doc.common || []).length + (doc.horizontal || []).length + (doc.vertical || []).length;
+      countText = String(total);
+    } else {
+      const items = schema.params.filter((p) =>
+        sec.id === "quick" ? p.quick : p.section === sec.id
+      );
+      modCount = items.filter((p) => !sameVal(getVal(p.name), p.default)).length;
+      countText = (modCount ? modCount + "/" : "") + items.length;
+    }
     const div = document.createElement("div");
     div.className = "nav-item" + (activeSection === sec.id && !searchTerm ? " active" : "");
-    div.innerHTML = `<span>${escHtml(sec.label)}</span><span class="badge ${modCount ? "dirty" : ""}">${modCount ? modCount + "/" : ""}${items.length}</span>`;
+    div.innerHTML = `<span>${escHtml(sec.label)}</span><span class="badge ${modCount ? "dirty" : ""}">${escHtml(countText)}</span>`;
     div.onclick = () => {
       activeSection = sec.id;
       if (searchTerm) {
@@ -976,11 +1131,257 @@ function makeControl(param) {
   return wrap;
 }
 
+function dumpSimpleYaml(kind, doc) {
+  const esc = (s) => JSON.stringify(String(s ?? ""));
+  const lines = [];
+  for (const g of ["common", "horizontal", "vertical"]) {
+    const list = (doc && doc[g]) || [];
+    if (!list.length) {
+      lines.push(`${g}: []`);
+      continue;
+    }
+    lines.push(`${g}:`);
+    for (const r of list) {
+      if (kind === "text_replacements") {
+        lines.push(`- pattern: ${esc(r.pattern || "")}`);
+        lines.push(`  replace: ${esc(r.replace || "")}`);
+        if (r.regex) lines.push(`  regex: true`);
+        if (r.enabled === false) lines.push(`  enabled: false`);
+        if (r.comment) lines.push(`  comment: ${esc(r.comment)}`);
+      } else {
+        lines.push(`- enabled: ${r.enabled === false ? "false" : "true"}`);
+        lines.push(`  pattern: ${esc(r.pattern || "")}`);
+        lines.push(`  regex: ${r.regex ? "true" : "false"}`);
+        const rot = Number(((r.style || {}).transform || {}).rotation || 0);
+        if (rot !== 0) {
+          lines.push(`  style:`);
+          lines.push(`    transform:`);
+          lines.push(`      rotation: ${rot}`);
+        } else {
+          lines.push(`  style: {}`);
+        }
+        lines.push(`  ruby: ${esc(r.ruby || "")}`);
+        lines.push(`  tcy: ${r.tcy ? "true" : "false"}`);
+        lines.push(`  comment: ${esc(r.comment || "")}`);
+      }
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+function downloadRulesYaml(kind) {
+  const text = dumpSimpleYaml(kind, workingRules[kind]);
+  const fname = kind === "text_replacements" ? "text_replacements.yaml" : "rich_text_rules.yaml";
+  const blob = new Blob([text], { type: "text/yaml;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast(`已导出 ${fname}`, "ok");
+}
+
+async function saveRules(kind) {
+  if (!IS_SERVER) {
+    downloadRulesYaml(kind);
+    return;
+  }
+  try {
+    const resp = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, data: workingRules[kind] }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "保存规则失败");
+    schema = data.schema;
+    syncWorkingRulesFromSchema();
+    renderNav();
+    renderMain();
+    showToast(`已保存 ${kind}.yaml`, "ok");
+  } catch (err) {
+    showToast("保存失败: " + err.message, "err");
+  }
+}
+
+function renderRulesSection(kind) {
+  const main = $("main");
+  const meta = schema.sections.find((s) => s.id === kind) || { label: kind, description: "" };
+  const doc = workingRules[kind] || { common: [], horizontal: [], vertical: [] };
+  const list = doc[activeRuleGroup] || [];
+
+  const head = document.createElement("div");
+  head.className = "section-head";
+  head.innerHTML = `<h2>${escHtml(meta.label)}</h2><p>${escHtml(meta.description)}</p>`;
+  main.appendChild(head);
+
+  const bar = document.createElement("div");
+  bar.className = "rule-bar";
+  const groupLabels = { common: "通用 common", horizontal: "横排 horizontal", vertical: "竖排 vertical" };
+  for (const g of ["common", "horizontal", "vertical"]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab-btn" + (activeRuleGroup === g ? " active" : "");
+    btn.textContent = `${groupLabels[g]} (${(doc[g] || []).length})`;
+    btn.onclick = () => { activeRuleGroup = g; renderMain(); };
+    bar.appendChild(btn);
+  }
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.textContent = "+ 新增规则";
+  addBtn.onclick = () => {
+    if (kind === "text_replacements") {
+      list.push({ pattern: "", replace: "", regex: false, enabled: true, comment: "" });
+    } else {
+      list.push({ enabled: true, pattern: "", regex: false, style: { transform: { rotation: -90.0 } }, ruby: "", tcy: false, comment: "" });
+    }
+    renderNav();
+    renderMain();
+  };
+  bar.appendChild(addBtn);
+
+  const expBtn = document.createElement("button");
+  expBtn.type = "button";
+  expBtn.textContent = "导出 YAML";
+  expBtn.onclick = () => downloadRulesYaml(kind);
+  bar.appendChild(expBtn);
+
+  const saveRuleBtn = document.createElement("button");
+  saveRuleBtn.type = "button";
+  saveRuleBtn.className = "primary";
+  saveRuleBtn.textContent = IS_SERVER ? "保存规则到 YAML" : "保存(导出 YAML)";
+  saveRuleBtn.onclick = () => saveRules(kind);
+  bar.appendChild(saveRuleBtn);
+  main.appendChild(bar);
+
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "当前分组暂无规则，点击「+ 新增规则」添加。";
+    main.appendChild(empty);
+    return;
+  }
+
+  const table = document.createElement("table");
+  table.className = "rule-table";
+  const thead = document.createElement("thead");
+  if (kind === "text_replacements") {
+    thead.innerHTML = "<tr><th style='width:54px'>启用</th><th style='width:22%'>匹配 pattern</th><th style='width:22%'>替换为 replace</th><th style='width:54px'>正则</th><th>备注 comment</th><th style='width:68px'>操作</th></tr>";
+  } else {
+    thead.innerHTML = "<tr><th style='width:54px'>启用</th><th style='width:26%'>匹配 pattern</th><th style='width:54px'>正则</th><th style='width:90px'>旋转角度</th><th style='width:64px'>纵中横</th><th>备注 comment</th><th style='width:68px'>操作</th></tr>";
+  }
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  list.forEach((rule, idx) => {
+    const tr = document.createElement("tr");
+
+    const tdEn = document.createElement("td");
+    const cbEn = document.createElement("input");
+    cbEn.type = "checkbox";
+    cbEn.checked = rule.enabled !== false;
+    cbEn.onchange = () => { rule.enabled = cbEn.checked; };
+    tdEn.appendChild(cbEn);
+    tr.appendChild(tdEn);
+
+    const tdPat = document.createElement("td");
+    const inPat = document.createElement("input");
+    inPat.type = "text";
+    inPat.value = String(rule.pattern ?? "");
+    inPat.oninput = () => { rule.pattern = inPat.value; };
+    tdPat.appendChild(inPat);
+    tr.appendChild(tdPat);
+
+    if (kind === "text_replacements") {
+      const tdRep = document.createElement("td");
+      const inRep = document.createElement("input");
+      inRep.type = "text";
+      inRep.value = String(rule.replace ?? "");
+      inRep.oninput = () => { rule.replace = inRep.value; };
+      tdRep.appendChild(inRep);
+      tr.appendChild(tdRep);
+
+      const tdRx = document.createElement("td");
+      const cbRx = document.createElement("input");
+      cbRx.type = "checkbox";
+      cbRx.checked = Boolean(rule.regex);
+      cbRx.onchange = () => { rule.regex = cbRx.checked; };
+      tdRx.appendChild(cbRx);
+      tr.appendChild(tdRx);
+    } else {
+      const tdRx = document.createElement("td");
+      const cbRx = document.createElement("input");
+      cbRx.type = "checkbox";
+      cbRx.checked = Boolean(rule.regex);
+      cbRx.onchange = () => { rule.regex = cbRx.checked; };
+      tdRx.appendChild(cbRx);
+      tr.appendChild(tdRx);
+
+      const tdRot = document.createElement("td");
+      const inRot = document.createElement("input");
+      inRot.type = "number";
+      inRot.step = "any";
+      const curRot = Number(((rule.style || {}).transform || {}).rotation || 0);
+      inRot.value = String(curRot);
+      inRot.oninput = () => {
+        const v = Number(inRot.value);
+        if (!Number.isNaN(v)) {
+          if (v === 0) {
+            rule.style = {};
+          } else {
+            rule.style = rule.style || {};
+            rule.style.transform = Object.assign({}, rule.style.transform || {}, { rotation: v });
+          }
+        }
+      };
+      tdRot.appendChild(inRot);
+      tr.appendChild(tdRot);
+
+      const tdTcy = document.createElement("td");
+      const cbTcy = document.createElement("input");
+      cbTcy.type = "checkbox";
+      cbTcy.checked = Boolean(rule.tcy);
+      cbTcy.onchange = () => { rule.tcy = cbTcy.checked; };
+      tdTcy.appendChild(cbTcy);
+      tr.appendChild(tdTcy);
+    }
+
+    const tdCmt = document.createElement("td");
+    const inCmt = document.createElement("input");
+    inCmt.type = "text";
+    inCmt.value = String(rule.comment ?? "");
+    inCmt.oninput = () => { rule.comment = inCmt.value; };
+    tdCmt.appendChild(inCmt);
+    tr.appendChild(tdCmt);
+
+    const tdDel = document.createElement("td");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "danger reset-mini";
+    delBtn.textContent = "删除";
+    delBtn.onclick = () => {
+      list.splice(idx, 1);
+      renderNav();
+      renderMain();
+    };
+    tdDel.appendChild(delBtn);
+    tr.appendChild(tdDel);
+
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  main.appendChild(table);
+}
+
 function renderMain() {
   const main = $("main");
   main.innerHTML = "";
 
   const q = searchTerm.trim().toLowerCase();
+  if (!q && (activeSection === "text_replacements" || activeSection === "rich_text_rules")) {
+    renderRulesSection(activeSection);
+    return;
+  }
   let items = schema.params.filter((p) => {
     if (q) {
       const hay = [
@@ -1100,6 +1501,14 @@ async function resetAll() {
   }
 }
 
+function syncWorkingRulesFromSchema() {
+  const r = (schema && schema.rules) || {};
+  workingRules = {
+    text_replacements: deepClone((r.text_replacements && r.text_replacements.data) || { common: [], horizontal: [], vertical: [] }),
+    rich_text_rules: deepClone((r.rich_text_rules && r.rich_text_rules.data) || { common: [], horizontal: [], vertical: [] }),
+  };
+}
+
 async function init() {
   try {
     if (IS_SERVER) {
@@ -1114,6 +1523,7 @@ async function init() {
       $("saveBtn").textContent = "保存(导出 JSON)";
     }
     workingConfig = deepClone(schema.config || {});
+    syncWorkingRulesFromSchema();
     $("cfgPath").textContent = schema.config_path || "config/config.json";
     renderNav();
     renderMain();
