@@ -167,6 +167,8 @@
     "daemon_idle_timeout": 600,
     "api_provider": null,
     "api_model": null,
-    "api_base": null
+    "api_base": null,
+    "log_detail": "full",
+    "log_readable": true
   }
 }

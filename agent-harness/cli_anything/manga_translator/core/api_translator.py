@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -37,6 +38,13 @@ from cli_anything.manga_translator.core.glossary import (
     parse_new_terms_block,
 )
 from cli_anything.manga_translator.core.manifest import parse_patch_text
+from cli_anything.manga_translator.core.run_logger import (
+    build_config_snapshot,
+    build_translation_pairs,
+    format_missing_ids,
+    get_readable_log_path,
+    sanitize_log_data,
+)
 from cli_anything.manga_translator.utils.manga_backend import deep_merge_dict, find_repo_root
 
 _API_REFUSAL_MARKERS = (
@@ -640,6 +648,7 @@ def call_api_translate(
 
     post_fn = http_post_fn or _default_http_post
     last_error: Optional[ApiTranslateError] = None
+    slot_attempts: list[dict[str, Any]] = []
 
     for cand in ordered:
         _throttle_rpm(f"{settings.provider}:{cand['model']}", settings.max_requests_per_minute)
@@ -662,6 +671,7 @@ def call_api_translate(
                 context_turns=context_turns,
             )
 
+        slot_t0 = time.monotonic()
         try:
             status_code, resp_json, raw_text = post_fn(
                 url,
@@ -671,46 +681,125 @@ def call_api_translate(
                 settings.proxy,
             )
         except Exception as exc:
+            slot_elapsed_ms = round((time.monotonic() - slot_t0) * 1000.0, 2)
+            slot_attempts.append(
+                {
+                    "slot": cand["slot"],
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "status_code": None,
+                    "elapsed_ms": slot_elapsed_ms,
+                    "error": "api_network_error",
+                    "message": sanitize_log_data(str(exc))[:300],
+                }
+            )
             last_error = ApiTranslateError(
                 f"API network error on {settings.provider} slot #{cand['slot']}: {exc}",
                 error="api_network_error",
                 exit_code=2,
-                details={"provider": settings.provider, "slot": cand["slot"]},
+                details={
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "slot": cand["slot"],
+                    "elapsed_ms": slot_elapsed_ms,
+                    "slot_attempts": list(slot_attempts),
+                },
             )
             continue
 
+        slot_elapsed_ms = round((time.monotonic() - slot_t0) * 1000.0, 2)
         if status_code >= 400:
             err_excerpt = raw_text[:400]
             lower_err = err_excerpt.lower()
             if status_code in {401, 403}:
+                slot_attempts.append(
+                    {
+                        "slot": cand["slot"],
+                        "provider": settings.provider,
+                        "model": cand["model"],
+                        "status_code": status_code,
+                        "elapsed_ms": slot_elapsed_ms,
+                        "error": "api_auth_error",
+                    }
+                )
                 last_error = ApiTranslateError(
                     f"API auth error (HTTP {status_code}) on {settings.provider} slot #{cand['slot']}: {err_excerpt}",
                     error="api_auth_error",
                     exit_code=2,
-                    details={"status_code": status_code, "slot": cand["slot"]},
+                    details={
+                        "status_code": status_code,
+                        "slot": cand["slot"],
+                        "elapsed_ms": slot_elapsed_ms,
+                        "slot_attempts": list(slot_attempts),
+                    },
                 )
                 continue
             if status_code == 429:
+                slot_attempts.append(
+                    {
+                        "slot": cand["slot"],
+                        "provider": settings.provider,
+                        "model": cand["model"],
+                        "status_code": status_code,
+                        "elapsed_ms": slot_elapsed_ms,
+                        "error": "api_rate_limited",
+                    }
+                )
                 last_error = ApiTranslateError(
                     f"API rate limited (HTTP 429) on {settings.provider} slot #{cand['slot']}: {err_excerpt}",
                     error="api_rate_limited",
                     exit_code=15,
-                    details={"status_code": status_code, "slot": cand["slot"]},
+                    details={
+                        "status_code": status_code,
+                        "slot": cand["slot"],
+                        "elapsed_ms": slot_elapsed_ms,
+                        "slot_attempts": list(slot_attempts),
+                    },
                 )
                 continue
             if any(m in lower_err for m in _API_REFUSAL_MARKERS):
+                slot_attempts.append(
+                    {
+                        "slot": cand["slot"],
+                        "provider": settings.provider,
+                        "model": cand["model"],
+                        "status_code": status_code,
+                        "elapsed_ms": slot_elapsed_ms,
+                        "error": "api_refusal",
+                    }
+                )
                 raise ApiTranslateError(
                     f"API content policy refusal (HTTP {status_code}): {err_excerpt}",
                     error="api_refusal",
                     exit_code=2,
                     refusal=True,
-                    details={"status_code": status_code, "slot": cand["slot"]},
+                    details={
+                        "status_code": status_code,
+                        "slot": cand["slot"],
+                        "elapsed_ms": slot_elapsed_ms,
+                        "slot_attempts": list(slot_attempts),
+                    },
                 )
+            slot_attempts.append(
+                {
+                    "slot": cand["slot"],
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "status_code": status_code,
+                    "elapsed_ms": slot_elapsed_ms,
+                    "error": "api_http_error",
+                }
+            )
             last_error = ApiTranslateError(
                 f"API HTTP {status_code} on {settings.provider} slot #{cand['slot']}: {err_excerpt}",
                 error="api_http_error",
                 exit_code=2,
-                details={"status_code": status_code, "slot": cand["slot"]},
+                details={
+                    "status_code": status_code,
+                    "slot": cand["slot"],
+                    "elapsed_ms": slot_elapsed_ms,
+                    "slot_attempts": list(slot_attempts),
+                },
             )
             continue
 
@@ -720,38 +809,95 @@ def call_api_translate(
             reply_text, block_flag = _parse_openai_response(resp_json)
 
         if block_flag and block_flag.lower() not in {"empty_choices", "empty_candidates"}:
+            slot_attempts.append(
+                {
+                    "slot": cand["slot"],
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "status_code": status_code,
+                    "elapsed_ms": slot_elapsed_ms,
+                    "error": "api_refusal",
+                    "block_reason": block_flag,
+                }
+            )
             raise ApiTranslateError(
                 f"API response blocked ({block_flag}) on {settings.provider} slot #{cand['slot']}.",
                 error="api_refusal",
                 exit_code=2,
                 refusal=True,
-                details={"block_reason": block_flag, "slot": cand["slot"]},
+                details={
+                    "block_reason": block_flag,
+                    "slot": cand["slot"],
+                    "elapsed_ms": slot_elapsed_ms,
+                    "slot_attempts": list(slot_attempts),
+                },
             )
 
         if not reply_text.strip():
+            slot_attempts.append(
+                {
+                    "slot": cand["slot"],
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "status_code": status_code,
+                    "elapsed_ms": slot_elapsed_ms,
+                    "error": "api_empty_response",
+                }
+            )
             last_error = ApiTranslateError(
                 f"Empty API response ({block_flag or 'blank'}) on {settings.provider} slot #{cand['slot']}.",
                 error="api_empty_response",
                 exit_code=2,
-                details={"slot": cand["slot"]},
+                details={
+                    "slot": cand["slot"],
+                    "elapsed_ms": slot_elapsed_ms,
+                    "slot_attempts": list(slot_attempts),
+                },
             )
             continue
 
         if _REFUSAL_PATTERN.search(reply_text) and "<<<TRANSLATIONS_START>>>" not in reply_text:
+            slot_attempts.append(
+                {
+                    "slot": cand["slot"],
+                    "provider": settings.provider,
+                    "model": cand["model"],
+                    "status_code": status_code,
+                    "elapsed_ms": slot_elapsed_ms,
+                    "error": "api_refusal",
+                }
+            )
             raise ApiTranslateError(
                 f"API model refusal: {reply_text[:300]}",
                 error="api_refusal",
                 exit_code=2,
                 refusal=True,
-                details={"slot": cand["slot"], "reply_excerpt": reply_text[:300]},
+                details={
+                    "slot": cand["slot"],
+                    "reply_excerpt": reply_text[:300],
+                    "elapsed_ms": slot_elapsed_ms,
+                    "slot_attempts": list(slot_attempts),
+                },
             )
 
+        slot_attempts.append(
+            {
+                "slot": cand["slot"],
+                "provider": settings.provider,
+                "model": cand["model"],
+                "status_code": status_code,
+                "elapsed_ms": slot_elapsed_ms,
+                "error": None,
+            }
+        )
         return {
             "summary": reply_text,
             "provider": settings.provider,
             "model": cand["model"],
             "slot": cand["slot"],
             "usage": resp_json.get("usage") or resp_json.get("usageMetadata") or {},
+            "elapsed_ms": slot_elapsed_ms,
+            "slot_attempts": slot_attempts,
         }
 
     assert last_error is not None
@@ -889,7 +1035,9 @@ def translate_via_api(
         include_line_counts=use_semantic_lb,
         max_pages=max(1, int(batch_pages)) if batch_pages else None,
     )
+    session_t0 = time.monotonic()
     log_path = create_gemlatch_log_path("cli_api", repo_root=effective_root)
+    readable_log_file = str(get_readable_log_path(log_path)) if log_path else ""
     append_gemlatch_log(
         log_path,
         {
@@ -905,11 +1053,26 @@ def translate_via_api(
             "multimodal": bool(multimodal),
             "extract_glossary": use_extract_glossary,
             "save_glossary": bool(save_glossary),
+            "config_snapshot": build_config_snapshot(repo_root=effective_root),
         },
     )
 
     if not batches:
         session_glossary.clear()
+        append_gemlatch_log(
+            log_path,
+            {
+                "event": "api_session_end",
+                "batches": 0,
+                "translated_dedup": 0,
+                "translated_regions": 0,
+                "missing_count": 0,
+                "skipped_batches": 0,
+                "extracted_terms_count": 0,
+                "saved_glossary_path": "",
+                "total_elapsed_ms": round((time.monotonic() - session_t0) * 1000.0, 2),
+            },
+        )
         return {
             "ok": True,
             "via": "api",
@@ -923,6 +1086,7 @@ def translate_via_api(
             "extracted_terms_count": 0,
             "saved_glossary_path": "",
             "log_file": str(log_path) if log_path else "",
+            "readable_log_file": readable_log_file,
             "patch": {"dedup": {}, "pages": {}},
         }
 
@@ -977,6 +1141,7 @@ def translate_via_api(
                         multimodal=bool(attachments and attempt == 0),
                         extract_glossary=use_extract_glossary,
                     )
+                    ctx_pages = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
                     append_gemlatch_log(
                         log_path,
                         {
@@ -984,10 +1149,18 @@ def translate_via_api(
                             "batch": idx,
                             "total_batches": len(batches),
                             "attempt": attempt,
+                            "pages": batch_page_keys,
+                            "provider": settings.provider,
+                            "model": settings.model,
                             "region_count": cur_batch.get("region_count", 0),
                             "attachments": len(attachments) if attempt == 0 else 0,
+                            "context_pages": ctx_pages,
+                            "matched_glossary": matched_gl,
+                            "system_prompt": sys_prompt,
+                            "user_prompt": usr_prompt,
                         },
                     )
+                    call_t0 = time.monotonic()
                     try:
                         report = caller(
                             sys_prompt,
@@ -998,15 +1171,24 @@ def translate_via_api(
                             context_turns=ctx_turns or None,
                         )
                     except ApiTranslateError as exc:
+                        call_elapsed_ms = round((time.monotonic() - call_t0) * 1000.0, 2)
                         append_gemlatch_log(
                             log_path,
                             {
                                 "event": "api_batch_error",
                                 "batch": idx,
                                 "attempt": attempt,
+                                "provider": settings.provider,
+                                "model": settings.model,
                                 "error": exc.error,
                                 "refusal": exc.refusal,
                                 "message": str(exc)[:500],
+                                "elapsed_ms": call_elapsed_ms,
+                                "status_code": exc.details.get("status_code") if isinstance(exc.details, dict) else None,
+                                "slot": exc.details.get("slot") if isinstance(exc.details, dict) else None,
+                                "slot_attempts": exc.details.get("slot_attempts") if isinstance(exc.details, dict) else None,
+                                "details": exc.details,
+                                "traceback": traceback.format_exc(),
                             },
                         )
                         if exc.error in {"api_config_error", "api_auth_error"}:
@@ -1015,22 +1197,36 @@ def translate_via_api(
                         if not skip_on_refusal and attempt >= max(0, int(max_retries)):
                             raise
                         continue
+                    call_elapsed_ms = round((time.monotonic() - call_t0) * 1000.0, 2)
 
+                    extracted_terms_batch: list[dict[str, Any]] = []
                     if use_extract_glossary:
-                        extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
+                        extracted_terms_batch = parse_new_terms_block(report)
+                        extracted_terms_count += session_glossary.merge_terms(extracted_terms_batch)
                     block = extract_translation_block(report)
                     parsed = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
                     _merge_patch(batch_patch, parsed)
                     missing_info = find_missing_entries(batch, batch_patch)
+                    raw_reply = str(report.get("summary") or "") if isinstance(report, dict) else ""
                     append_gemlatch_log(
                         log_path,
                         {
                             "event": "api_batch_response",
                             "batch": idx,
                             "attempt": attempt,
+                            "provider": report.get("provider", settings.provider) if isinstance(report, dict) else settings.provider,
+                            "model": report.get("model", settings.model) if isinstance(report, dict) else settings.model,
+                            "slot": report.get("slot") if isinstance(report, dict) else None,
+                            "usage": report.get("usage") if isinstance(report, dict) else {},
+                            "elapsed_ms": report.get("elapsed_ms", call_elapsed_ms) if isinstance(report, dict) else call_elapsed_ms,
+                            "slot_attempts": report.get("slot_attempts") if isinstance(report, dict) else None,
                             "has_block": bool(block),
                             "missing_count": missing_info["missing_count"],
-                            "slot": report.get("slot") if isinstance(report, dict) else None,
+                            "missing_ids": format_missing_ids(missing_info),
+                            "raw_reply": raw_reply,
+                            "extracted_tsv": block or "",
+                            "translations": build_translation_pairs(cur_batch, parsed),
+                            "extracted_terms": extracted_terms_batch,
                         },
                     )
                     if missing_info["missing_count"] == 0:
@@ -1039,13 +1235,20 @@ def translate_via_api(
 
                 if missing_info["missing_count"] > 0:
                     if skip_on_refusal:
-                        skipped_batches.append(
+                        skipped_entry = {
+                            "batch": idx,
+                            "pages": sorted((batch.get("pages") or {}).keys()),
+                            "missing_count": missing_info["missing_count"],
+                            "refusal": last_refusal,
+                        }
+                        skipped_batches.append(skipped_entry)
+                        append_gemlatch_log(
+                            log_path,
                             {
-                                "batch": idx,
-                                "pages": sorted((batch.get("pages") or {}).keys()),
-                                "missing_count": missing_info["missing_count"],
-                                "refusal": last_refusal,
-                            }
+                                "event": "api_batch_skipped",
+                                **skipped_entry,
+                                "missing_ids": format_missing_ids(missing_info),
+                            },
                         )
                     else:
                         raise ApiTranslateError(
@@ -1068,8 +1271,17 @@ def translate_via_api(
             )
             try:
                 saved_glossary_path = str(session_glossary.save_to(str(default_name), repo_root=effective_root))
-            except Exception:
+            except Exception as gl_exc:
                 saved_glossary_path = ""
+                append_gemlatch_log(
+                    log_path,
+                    {
+                        "event": "save_glossary_error",
+                        "name": str(default_name),
+                        "error": str(gl_exc),
+                        "traceback": traceback.format_exc(),
+                    },
+                )
         session_glossary.clear()
 
     full_missing = find_missing_entries(
@@ -1095,6 +1307,7 @@ def translate_via_api(
             "skipped_batches": len(skipped_batches),
             "extracted_terms_count": extracted_terms_count,
             "saved_glossary_path": saved_glossary_path,
+            "total_elapsed_ms": round((time.monotonic() - session_t0) * 1000.0, 2),
         },
     )
     return {
@@ -1110,5 +1323,6 @@ def translate_via_api(
         "extracted_terms_count": extracted_terms_count,
         "saved_glossary_path": saved_glossary_path,
         "log_file": str(log_path) if log_path else "",
+        "readable_log_file": readable_log_file,
         "patch": combined_patch,
     }

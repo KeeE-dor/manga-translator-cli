@@ -3558,6 +3558,130 @@ def test_config_ui_rejects_non_local_host_header(tmp_path: Path) -> None:
         server.server_close()
 
 
+def test_run_logger_sanitize_log_data_redacts_secrets() -> None:
+    from cli_anything.manga_translator.core.run_logger import sanitize_log_data
+
+    payload = {
+        "user_api_key": "sk-secret-12345",
+        "empty_api_key": "",
+        "none_token": None,
+        "auth_token": "tok-abc-999",
+        "nested": {
+            "client_secret": "shh-secret",
+            "db_password": "p@ssword!",
+            "Authorization": "Bearer sk-live-xyz",
+            "cookie": "sid=123",
+            "credential_blob": "cred-1",
+            "url": "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent?key=AIzaSecretKey123&alt=json",
+            "proxy": "http://alice:supersecret@proxy.local:8080",
+            "note": "Header was Bearer sk-inline-token-99 and ok",
+        },
+        "safe": "hello",
+    }
+    cleaned = sanitize_log_data(payload)
+    assert cleaned["user_api_key"] == "***REDACTED***"
+    assert cleaned["empty_api_key"] == ""
+    assert cleaned["none_token"] is None
+    assert cleaned["auth_token"] == "***REDACTED***"
+    assert cleaned["nested"]["client_secret"] == "***REDACTED***"
+    assert cleaned["nested"]["db_password"] == "***REDACTED***"
+    assert cleaned["nested"]["Authorization"] == "***REDACTED***"
+    assert cleaned["nested"]["cookie"] == "***REDACTED***"
+    assert cleaned["nested"]["credential_blob"] == "***REDACTED***"
+    assert cleaned["nested"]["url"].endswith("?key=***REDACTED***&alt=json")
+    assert cleaned["nested"]["proxy"] == "http://***REDACTED***@proxy.local:8080"
+    assert cleaned["nested"]["note"] == "Header was Bearer ***REDACTED*** and ok"
+    assert cleaned["safe"] == "hello"
+    dumped = json.dumps(cleaned)
+    for leaked in ("sk-secret-12345", "tok-abc-999", "shh-secret", "AIzaSecretKey123", "supersecret", "sk-inline-token-99"):
+        assert leaked not in dumped
+
+
+def test_run_logger_detail_levels_and_millisecond_ts(tmp_path: Path) -> None:
+    import re
+    from cli_anything.manga_translator.core.run_logger import append_run_log
+
+    long_prompt = "P" * 5000
+    event = {
+        "event": "batch_response",
+        "batch": 1,
+        "elapsed_ms": 123.45,
+        "prompt": long_prompt,
+        "raw_reply": "R" * 4500,
+        "translations": [{"id": "P0:0", "src": "おはよう", "dst": "早上好"}],
+        "config_snapshot": {"agent_cli": {"via": "api"}},
+    }
+
+    p_full = tmp_path / "full.jsonl"
+    append_run_log(p_full, event, detail_level="full", readable=False)
+    rec_full = json.loads(p_full.read_text(encoding="utf-8").strip())
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$", rec_full["ts"])
+    assert rec_full["prompt"] == long_prompt
+    assert rec_full["translations"] == [{"id": "P0:0", "src": "おはよう", "dst": "早上好"}]
+    assert "config_snapshot" in rec_full
+
+    p_detailed = tmp_path / "detailed.jsonl"
+    append_run_log(p_detailed, event, detail_level="detailed", readable=False)
+    rec_det = json.loads(p_detailed.read_text(encoding="utf-8").strip())
+    assert rec_det["prompt"].endswith("...[truncated]")
+    assert len(rec_det["prompt"]) == 4000 + len("...[truncated]")
+    assert rec_det["raw_reply"].endswith("...[truncated]")
+    assert rec_det["translations"] == [{"id": "P0:0", "src": "おはよう", "dst": "早上好"}]
+    assert "config_snapshot" in rec_det
+
+    p_std = tmp_path / "standard.jsonl"
+    append_run_log(p_std, event, detail_level="standard", readable=False)
+    rec_std = json.loads(p_std.read_text(encoding="utf-8").strip())
+    assert rec_std["elapsed_ms"] == 123.45
+    assert "prompt" not in rec_std
+    assert "raw_reply" not in rec_std
+    assert "translations" not in rec_std
+    assert "config_snapshot" not in rec_std
+
+
+def test_run_logger_readable_companion_log(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.run_logger import append_run_log, get_readable_log_path
+
+    log_path = tmp_path / "sample_run.jsonl"
+    append_run_log(
+        log_path,
+        {
+            "event": "batch_response",
+            "batch": 1,
+            "elapsed_ms": 456.78,
+            "translations": [
+                {"id": "P0:0", "src": "こんにちは", "dst": "你好"},
+                {"id": "P0:1", "src": "ありがとう", "dst": "谢谢"},
+            ],
+            "extracted_terms": [{"category": "Person", "original": "咲季", "translation": "咲季"}],
+        },
+        detail_level="full",
+        readable=True,
+    )
+    readable_path = get_readable_log_path(log_path)
+    assert readable_path is not None and readable_path.is_file()
+    content = readable_path.read_text(encoding="utf-8")
+    assert "[BATCH_RESPONSE]" in content
+    assert "elapsed_ms=456.78" in content
+    assert "[P0:0] こんにちは -> 你好" in content
+    assert "[P0:1] ありがとう -> 谢谢" in content
+    assert "[Person] 咲季 -> 咲季" in content
+
+
+def test_run_logger_env_var_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cli_anything.manga_translator.core.run_logger import create_run_log_path, resolve_log_dir
+
+    custom_dir = tmp_path / "isolated_logs"
+    monkeypatch.setenv("MANGA_TRANSLATOR_LOG_DIR", str(custom_dir))
+    assert resolve_log_dir() == custom_dir
+    log_path = create_run_log_path("cli_test")
+    assert log_path is not None
+    assert log_path.parent == custom_dir
+    assert log_path.name.startswith("cli_test_")
+    assert log_path.suffix == ".jsonl"
+
+
+
 
 
 

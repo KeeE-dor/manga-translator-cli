@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +21,7 @@ from cli_anything.manga_translator.core.gemlatch_translator import (
     append_gemlatch_log,
     create_gemlatch_log_path,
 )
+from cli_anything.manga_translator.core.run_logger import get_readable_log_path
 from cli_anything.manga_translator.utils.manga_backend import (
     PersistentBackendWorker,
     deep_merge_dict,
@@ -69,7 +71,12 @@ class _DaemonState:
 
         log_path = create_gemlatch_log_path("cli_agent_daemon", repo_root=self.repo_root)
         self.log_file: str = str(log_path) if log_path else ""
+        self.readable_log_file: str = str(get_readable_log_path(log_path)) if log_path else ""
         self.worker_log_file: str = ""
+        self.started_monotonic: float = time.monotonic()
+        self._start_logged: bool = False
+        self._shutdown_logged: bool = False
+        self._shutdown_reason: str = "shutdown"
 
         self.cond = threading.Condition()
         self.stop_event = threading.Event()
@@ -136,6 +143,7 @@ class _DaemonState:
                 "current_task": dict(self.current_task) if self.current_task else None,
                 "idle_seconds": round(max(0.0, time.monotonic() - self.last_activity), 3),
                 "log_file": self.log_file,
+                "readable_log_file": self.readable_log_file,
                 "worker_log_file": self.worker_log_file,
             }
 
@@ -209,6 +217,7 @@ class _DaemonState:
                 "failed_render": dict(self.failed_render),
                 "extracted_pages": sorted(self.extracted_set),
             }
+        self._shutdown_reason = "drain"
         threading.Thread(target=self._stop_now, daemon=True).start()
         return result
 
@@ -219,13 +228,31 @@ class _DaemonState:
             self.render_queue.clear()
             self.shutdown_requested = True
             self.cond.notify_all()
+        self._shutdown_reason = "shutdown"
         threading.Thread(target=self._stop_now, daemon=True).start()
         return {"ok": True}
+
+    def _log_shutdown_once(self, reason: Optional[str] = None) -> None:
+        if self._shutdown_logged:
+            return
+        self._shutdown_logged = True
+        self._log(
+            {
+                "event": "daemon_shutdown",
+                "reason": reason or self._shutdown_reason,
+                "total_elapsed_ms": round((time.monotonic() - self.started_monotonic) * 1000.0, 2),
+                "extracted_pages": len(self.extracted_set),
+                "rendered_pages": len(self.rendered_paths),
+                "failed_extract": len(self.failed_extract),
+                "failed_render": len(self.failed_render),
+            }
+        )
 
     def _stop_now(self) -> None:
         if self.stop_event.is_set():
             return
         self.stop_event.set()
+        self._log_shutdown_once()
         _remove_file_quiet(self.state_path)
         srv = self.server
         if srv is not None:
@@ -279,9 +306,20 @@ class _DaemonState:
                 self.current_task = None
                 self._touch()
                 self.cond.notify_all()
+            self._log(
+                {
+                    "event": "daemon_extract",
+                    "page": pidx,
+                    "ok": True,
+                    "skipped": True,
+                    "json_path": str(json_path),
+                    "elapsed_ms": 0.0,
+                }
+            )
             return
 
         img_path = str(self.pages[pidx]["image_path"])
+        ext_t0 = time.monotonic()
         try:
             res = worker.run_stage(
                 "extract",
@@ -290,12 +328,16 @@ class _DaemonState:
                 overwrite=self.overwrite,
                 timeout_sec=self.timeout_sec,
             )
+            elapsed_ms = round((time.monotonic() - ext_t0) * 1000.0, 2)
             ok = bool(res.get("ok", True))
             items = res.get("items") or []
-            if items and items[0].get("json_path"):
-                self.pages[pidx]["json_path"] = items[0]["json_path"]
+            item0 = items[0] if items and isinstance(items[0], dict) else {}
+            if item0.get("json_path"):
+                self.pages[pidx]["json_path"] = item0["json_path"]
+            resolved_json = self._page_json_path(pidx)
+            regions_count = item0.get("regions_count")
             with self.cond:
-                if ok or self._page_json_path(pidx).is_file():
+                if ok or resolved_json.is_file():
                     self.extracted_set.add(pidx)
                     self.failed_extract.pop(str(pidx), None)
                 else:
@@ -303,14 +345,34 @@ class _DaemonState:
                 self.current_task = None
                 self._touch()
                 self.cond.notify_all()
-            self._log({"event": "daemon_extract", "page": pidx, "ok": ok})
+            self._log(
+                {
+                    "event": "daemon_extract",
+                    "page": pidx,
+                    "ok": ok,
+                    "skipped": False,
+                    "elapsed_ms": elapsed_ms,
+                    "regions": regions_count,
+                    "json_path": str(resolved_json) if resolved_json.is_file() else str(item0.get("json_path") or ""),
+                    "error": res.get("error"),
+                }
+            )
         except Exception as exc:
+            elapsed_ms = round((time.monotonic() - ext_t0) * 1000.0, 2)
             with self.cond:
                 self.failed_extract[str(pidx)] = str(exc)
                 self.current_task = None
                 self._touch()
                 self.cond.notify_all()
-            self._log({"event": "daemon_extract_error", "page": pidx, "error": str(exc)})
+            self._log(
+                {
+                    "event": "daemon_extract_error",
+                    "page": pidx,
+                    "error": str(exc),
+                    "elapsed_ms": elapsed_ms,
+                    "traceback": traceback.format_exc(),
+                }
+            )
 
     def _run_render_task(self, worker: Any, job: dict[str, Any]) -> None:
         pages = [int(p) for p in (job.get("pages") or [])]
@@ -322,16 +384,24 @@ class _DaemonState:
         preset_cfg = EXPORT_PRESETS.get(preset, EXPORT_PRESETS["chinese_png"])
         effective_chinese = False if output_dir else bool(preset_cfg.get("save_to_chinese_dir", True))
         effective_format = preset_cfg.get("output_format")
+        job_t0 = time.monotonic()
+        page_results: list[dict[str, Any]] = []
 
         try:
             for pidx in pages:
+                page_t0 = time.monotonic()
                 if not (0 <= pidx < len(self.pages)):
                     with self.cond:
                         self.failed_render[str(pidx)] = "page_index_out_of_range"
+                    page_results.append({"page": pidx, "ok": False, "error": "page_index_out_of_range"})
                     continue
                 img_path = str(self.pages[pidx]["image_path"])
+                inp_elapsed_ms: Optional[float] = None
+                rnd_elapsed_ms: Optional[float] = None
+                out_p: Optional[str] = None
                 try:
                     if inpaint:
+                        inp_t0 = time.monotonic()
                         inp_res = worker.run_stage(
                             "inpaint",
                             [img_path],
@@ -339,15 +409,27 @@ class _DaemonState:
                             overwrite=overwrite,
                             timeout_sec=self.timeout_sec,
                         )
+                        inp_elapsed_ms = round((time.monotonic() - inp_t0) * 1000.0, 2)
                         items = inp_res.get("items") or []
                         if items and items[0].get("inpainted_path"):
                             self.pages[pidx]["inpainted_path"] = items[0]["inpainted_path"]
                         if not inp_res.get("ok", True):
+                            err_str = str(inp_res.get("error") or "inpaint_failed")
                             with self.cond:
-                                self.failed_render[str(pidx)] = str(inp_res.get("error") or "inpaint_failed")
+                                self.failed_render[str(pidx)] = err_str
+                            page_results.append(
+                                {
+                                    "page": pidx,
+                                    "ok": False,
+                                    "stage": "inpaint",
+                                    "inpaint_elapsed_ms": inp_elapsed_ms,
+                                    "error": err_str,
+                                }
+                            )
                             continue
 
                     if not no_render:
+                        rnd_t0 = time.monotonic()
                         rnd_res = worker.run_stage(
                             "render",
                             [img_path],
@@ -358,25 +440,72 @@ class _DaemonState:
                             output_format=effective_format,
                             timeout_sec=self.timeout_sec,
                         )
+                        rnd_elapsed_ms = round((time.monotonic() - rnd_t0) * 1000.0, 2)
                         items = rnd_res.get("items") or []
                         out_p = items[0].get("output_path") if items else None
                         if not rnd_res.get("ok", True) and not out_p:
+                            err_str = str(rnd_res.get("error") or "render_failed")
                             with self.cond:
-                                self.failed_render[str(pidx)] = str(rnd_res.get("error") or "render_failed")
+                                self.failed_render[str(pidx)] = err_str
+                            page_results.append(
+                                {
+                                    "page": pidx,
+                                    "ok": False,
+                                    "stage": "render",
+                                    "inpaint_elapsed_ms": inp_elapsed_ms,
+                                    "render_elapsed_ms": rnd_elapsed_ms,
+                                    "error": err_str,
+                                }
+                            )
                             continue
                         if out_p:
                             with self.cond:
                                 self.rendered_paths.append(str(out_p))
+                    page_results.append(
+                        {
+                            "page": pidx,
+                            "ok": True,
+                            "elapsed_ms": round((time.monotonic() - page_t0) * 1000.0, 2),
+                            "inpaint_elapsed_ms": inp_elapsed_ms,
+                            "render_elapsed_ms": rnd_elapsed_ms,
+                            "output_path": out_p,
+                        }
+                    )
                 except Exception as exc:
                     with self.cond:
                         self.failed_render[str(pidx)] = str(exc)
+                    page_results.append(
+                        {
+                            "page": pidx,
+                            "ok": False,
+                            "elapsed_ms": round((time.monotonic() - page_t0) * 1000.0, 2),
+                            "error": str(exc),
+                        }
+                    )
+                    self._log(
+                        {
+                            "event": "daemon_render_error",
+                            "page": pidx,
+                            "error": str(exc),
+                            "traceback": traceback.format_exc(),
+                        }
+                    )
         finally:
             with self.cond:
                 self.render_in_flight = max(0, self.render_in_flight - len(pages))
                 self.current_task = None
                 self._touch()
                 self.cond.notify_all()
-            self._log({"event": "daemon_render", "pages": pages, "inpaint": inpaint, "no_render": no_render})
+            self._log(
+                {
+                    "event": "daemon_render",
+                    "pages": pages,
+                    "inpaint": inpaint,
+                    "no_render": no_render,
+                    "elapsed_ms": round((time.monotonic() - job_t0) * 1000.0, 2),
+                    "page_results": page_results,
+                }
+            )
 
     def consumer_loop(self) -> None:
         try:
@@ -411,6 +540,7 @@ class _DaemonState:
                 )
                 elapsed = time.monotonic() - self.last_activity
                 if not busy and elapsed >= self.idle_timeout:
+                    self._shutdown_reason = "idle_timeout"
                     self.shutdown_requested = True
                     self.cond.notify_all()
                     break
@@ -434,6 +564,21 @@ class AgentGpuDaemonServer(ThreadingHTTPServer):
 
     def start_background_threads(self) -> None:
         state = self.daemon_state
+        if not state._start_logged:
+            state._start_logged = True
+            host, port = self.server_address[0], self.server_address[1]
+            state._log(
+                {
+                    "event": "daemon_start",
+                    "pid": os.getpid(),
+                    "host": host,
+                    "port": port,
+                    "total_pages": len(state.pages),
+                    "prefetch_pages": len(state.prefetch_extract),
+                    "idle_timeout": state.idle_timeout,
+                    "work_dir": str(state.work_dir),
+                }
+            )
         state.consumer_thread = threading.Thread(target=state.consumer_loop, name="agent-gpu-consumer", daemon=True)
         state.consumer_thread.start()
         if state.idle_timeout > 0:
@@ -446,6 +591,7 @@ class AgentGpuDaemonServer(ThreadingHTTPServer):
         with state.cond:
             state.cond.notify_all()
         state.stop_event.set()
+        state._log_shutdown_once("server_exit")
         _remove_file_quiet(state.state_path)
         try:
             self.shutdown()
@@ -811,6 +957,7 @@ def _run_server_cli(state_path: Path, init_path: Path, *, worker_cls: Any = Pers
         "token": token,
         "started_at": init_data.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "log_file": daemon_state.log_file,
+        "readable_log_file": daemon_state.readable_log_file,
         "worker_log_file": daemon_state.worker_log_file,
         "idle_timeout": daemon_state.idle_timeout,
     }

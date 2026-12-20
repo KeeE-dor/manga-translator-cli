@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -343,6 +344,7 @@ def main() -> None:
                 batch_paths = list(image_paths)
 
             for img_path in fast_paths:
+                t_item = time.perf_counter()
                 j_path = find_json_path(img_path)
                 target_inpainted = get_inpainted_path(img_path, create_dir=True)
                 if not overwrite and os.path.exists(target_inpainted):
@@ -355,6 +357,8 @@ def main() -> None:
                         "ok": True,
                         "skipped": True,
                         "error": None,
+                        "mode": "fast",
+                        "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
                     }
                     continue
                 try:
@@ -386,6 +390,13 @@ def main() -> None:
                         ctx.mask = loop.run_until_complete(translator._run_mask_refinement(config, ctx))
                     inpainted_img = loop.run_until_complete(translator._run_inpainting(config, ctx))
                     saved_path = translator._save_inpainted_image(img_path, inpainted_img)
+                    _item_meta = {
+                        "mode": "fast",
+                        "mask_is_refined": bool(mask_is_refined),
+                        "inpainter": str(getattr(getattr(config, "inpainter", None), "inpainter", "")),
+                        "solid_fill_pure_bubbles": bool(getattr(getattr(config, "inpainter", None), "solid_fill_pure_bubbles", False)),
+                        "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
+                    }
                     if saved_path:
                         succeeded += 1
                         items_by_path[img_path] = {
@@ -395,6 +406,7 @@ def main() -> None:
                             "output_path": None,
                             "ok": True,
                             "error": None,
+                            **_item_meta,
                         }
                     else:
                         failed += 1
@@ -405,8 +417,10 @@ def main() -> None:
                             "output_path": None,
                             "ok": False,
                             "error": "Failed to save inpainted image",
+                            **_item_meta,
                         }
                 except Exception as exc:
+                    traceback.print_exc(file=sys.stderr)
                     failed += 1
                     items_by_path[img_path] = {
                         "image_path": img_path,
@@ -415,14 +429,19 @@ def main() -> None:
                         "output_path": None,
                         "ok": False,
                         "error": str(exc),
+                        "mode": "fast",
+                        "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
                     }
 
             if batch_paths:
+                t_batch = time.perf_counter()
                 try:
                     images_with_configs = [(p, config) for p in batch_paths]
                     contexts = loop.run_until_complete(
                         translator.translate_batch(images_with_configs, save_info=save_info)
                     )
+                    batch_elapsed_ms = round((time.perf_counter() - t_batch) * 1000.0, 2)
+                    per_item_ms = round(batch_elapsed_ms / max(1, len(batch_paths)), 2)
                     for idx, img_path in enumerate(batch_paths):
                         ctx = contexts[idx] if idx < len(contexts) else None
                         j_path = find_json_path(img_path)
@@ -431,7 +450,26 @@ def main() -> None:
                         ctx_ok = False
                         ctx_skipped = False
                         err_msg = None
+                        extra_meta: dict = {"elapsed_ms": per_item_ms}
+                        if stage == "extract":
+                            extra_meta["detector"] = str(getattr(getattr(config, "detector", None), "detector", ""))
+                            extra_meta["ocr"] = str(getattr(getattr(config, "ocr", None), "ocr", ""))
+                        elif stage == "inpaint":
+                            extra_meta["mode"] = "batch"
+                            extra_meta["inpainter"] = str(getattr(getattr(config, "inpainter", None), "inpainter", ""))
+                            extra_meta["solid_fill_pure_bubbles"] = bool(getattr(getattr(config, "inpainter", None), "solid_fill_pure_bubbles", False))
+                        elif stage in {"render", "translate_builtin"}:
+                            extra_meta["renderer"] = str(getattr(getattr(config, "render", None), "renderer", ""))
+                            extra_meta["layout_mode"] = str(getattr(getattr(config, "render", None), "layout_mode", ""))
+                            extra_meta["font_family"] = str(getattr(getattr(config, "render", None), "font_family", "") or "")
                         if ctx is not None:
+                            if stage == "extract":
+                                tr_list = getattr(ctx, "text_regions", None)
+                                if tr_list is not None:
+                                    extra_meta["regions_count"] = len(tr_list)
+                                img_rgb = getattr(ctx, "img_rgb", None)
+                                if img_rgb is not None and hasattr(img_rgb, "shape") and len(img_rgb.shape) >= 2:
+                                    extra_meta["image_size"] = [int(img_rgb.shape[1]), int(img_rgb.shape[0])]
                             if stage == "extract" and getattr(ctx, "mask_raw", None) is not None:
                                 _save_raw_mask_sidecar(img_path, getattr(ctx, "mask_raw", None))
                             out_path = getattr(ctx, "output_path", None)
@@ -463,6 +501,7 @@ def main() -> None:
                             "ok": bool(ctx_ok),
                             "skipped": ctx_skipped,
                             "error": err_msg,
+                            **extra_meta,
                         }
                 except Exception as exc:
                     traceback.print_exc(file=sys.stderr)
@@ -475,6 +514,7 @@ def main() -> None:
                             "output_path": None,
                             "ok": False,
                             "error": str(exc),
+                            "elapsed_ms": round((time.perf_counter() - t_batch) * 1000.0, 2),
                         }
 
             ordered_items = [items_by_path[p] for p in image_paths if p in items_by_path]
@@ -516,7 +556,9 @@ class PersistentBackendWorker:
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="mt_gpu_worker_"))
         self._script_path = self._tmp_dir / "worker.py"
         self._script_path.write_text(_PERSISTENT_WORKER_SCRIPT, encoding="utf-8")
-        self._log_file = self.repo_root / "result" / f"cli_worker_{time.strftime('%Y%m%d_%H%M%S')}.log"
+        env_log_dir = os.environ.get("MANGA_TRANSLATOR_LOG_DIR", "").strip()
+        log_dir = Path(env_log_dir).expanduser() if env_log_dir else (self.repo_root / "result")
+        self._log_file = log_dir / f"cli_worker_{time.strftime('%Y%m%d_%H%M%S')}.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
         self._stderr_handle = open(self._log_file, "a", encoding="utf-8", buffering=1)
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -712,6 +754,7 @@ import json
 import logging
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -1001,6 +1044,7 @@ async def _run_stage(payload: dict) -> dict:
             batch_paths = list(image_paths)
 
         for img_path in fast_paths:
+            t_item = time.perf_counter()
             j_path = find_json_path(img_path)
             target_inpainted = get_inpainted_path(img_path, create_dir=True)
             if not overwrite and os.path.exists(target_inpainted):
@@ -1013,6 +1057,8 @@ async def _run_stage(payload: dict) -> dict:
                     "ok": True,
                     "skipped": True,
                     "error": None,
+                    "mode": "fast",
+                    "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
                 }
                 continue
             try:
@@ -1044,6 +1090,13 @@ async def _run_stage(payload: dict) -> dict:
                     ctx.mask = await translator._run_mask_refinement(config, ctx)
                 inpainted_img = await translator._run_inpainting(config, ctx)
                 saved_path = translator._save_inpainted_image(img_path, inpainted_img)
+                _item_meta = {
+                    "mode": "fast",
+                    "mask_is_refined": bool(mask_is_refined),
+                    "inpainter": str(getattr(getattr(config, "inpainter", None), "inpainter", "")),
+                    "solid_fill_pure_bubbles": bool(getattr(getattr(config, "inpainter", None), "solid_fill_pure_bubbles", False)),
+                    "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
+                }
                 if saved_path:
                     succeeded += 1
                     items_by_path[img_path] = {
@@ -1053,6 +1106,7 @@ async def _run_stage(payload: dict) -> dict:
                         "output_path": None,
                         "ok": True,
                         "error": None,
+                        **_item_meta,
                     }
                 else:
                     failed += 1
@@ -1063,9 +1117,11 @@ async def _run_stage(payload: dict) -> dict:
                         "output_path": None,
                         "ok": False,
                         "error": "Failed to save inpainted image",
+                        **_item_meta,
                     }
             except Exception as exc:
                 logger.exception("Fast inpaint failed for %s", img_path)
+                traceback.print_exc(file=sys.stderr)
                 failed += 1
                 items_by_path[img_path] = {
                     "image_path": img_path,
@@ -1074,14 +1130,19 @@ async def _run_stage(payload: dict) -> dict:
                     "output_path": None,
                     "ok": False,
                     "error": str(exc),
+                    "mode": "fast",
+                    "elapsed_ms": round((time.perf_counter() - t_item) * 1000.0, 2),
                 }
 
         if batch_paths:
+            t_batch = time.perf_counter()
             images_with_configs = [(p, config) for p in batch_paths]
             contexts = await translator.translate_batch(
                 images_with_configs,
                 save_info=save_info,
             )
+            batch_elapsed_ms = round((time.perf_counter() - t_batch) * 1000.0, 2)
+            per_item_ms = round(batch_elapsed_ms / max(1, len(batch_paths)), 2)
             for idx, img_path in enumerate(batch_paths):
                 ctx = contexts[idx] if idx < len(contexts) else None
                 j_path = find_json_path(img_path)
@@ -1090,7 +1151,26 @@ async def _run_stage(payload: dict) -> dict:
                 ctx_ok = False
                 ctx_skipped = False
                 err_msg = None
+                extra_meta: dict = {"elapsed_ms": per_item_ms}
+                if stage == "extract":
+                    extra_meta["detector"] = str(getattr(getattr(config, "detector", None), "detector", ""))
+                    extra_meta["ocr"] = str(getattr(getattr(config, "ocr", None), "ocr", ""))
+                elif stage == "inpaint":
+                    extra_meta["mode"] = "batch"
+                    extra_meta["inpainter"] = str(getattr(getattr(config, "inpainter", None), "inpainter", ""))
+                    extra_meta["solid_fill_pure_bubbles"] = bool(getattr(getattr(config, "inpainter", None), "solid_fill_pure_bubbles", False))
+                elif stage in {"render", "translate_builtin"}:
+                    extra_meta["renderer"] = str(getattr(getattr(config, "render", None), "renderer", ""))
+                    extra_meta["layout_mode"] = str(getattr(getattr(config, "render", None), "layout_mode", ""))
+                    extra_meta["font_family"] = str(getattr(getattr(config, "render", None), "font_family", "") or "")
                 if ctx is not None:
+                    if stage == "extract":
+                        tr_list = getattr(ctx, "text_regions", None)
+                        if tr_list is not None:
+                            extra_meta["regions_count"] = len(tr_list)
+                        img_rgb = getattr(ctx, "img_rgb", None)
+                        if img_rgb is not None and hasattr(img_rgb, "shape") and len(img_rgb.shape) >= 2:
+                            extra_meta["image_size"] = [int(img_rgb.shape[1]), int(img_rgb.shape[0])]
                     if stage == "extract" and getattr(ctx, "mask_raw", None) is not None:
                         _save_raw_mask_sidecar(img_path, getattr(ctx, "mask_raw", None))
                     out_path = getattr(ctx, "output_path", None)
@@ -1124,6 +1204,7 @@ async def _run_stage(payload: dict) -> dict:
                     "ok": bool(ctx_ok),
                     "skipped": ctx_skipped,
                     "error": err_msg,
+                    **extra_meta,
                 }
 
         ordered_items = [items_by_path[p] for p in image_paths if p in items_by_path]
@@ -1465,7 +1546,8 @@ def run_backend_stage(
     repo_root = find_repo_root()
     backend_python = find_backend_python(repo_root)
     ts = time.strftime("%Y%m%d_%H%M%S")
-    log_dir = repo_root / "result"
+    env_log_dir = os.environ.get("MANGA_TRANSLATOR_LOG_DIR", "").strip()
+    log_dir = Path(env_log_dir).expanduser() if env_log_dir else (repo_root / "result")
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"cli_backend_{stage}_{ts}.log"
 

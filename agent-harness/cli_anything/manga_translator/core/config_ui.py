@@ -79,6 +79,8 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "agent_cli.api_provider": ("API 服务商", "CLI api 模式专用，例如 openai / deepseek"),
     "agent_cli.api_model": ("API 模型名", "CLI api 模式专用，填写模型 ID"),
     "agent_cli.api_base": ("API Base URL", "CLI api 模式专用，兼容 OpenAI 的接口地址"),
+    "agent_cli.log_detail": ("运行日志详细度", "控制 result/ 运行日志记录粒度：standard（摘要）、detailed（长文本截断）、full（全量原文/译文/提示词）"),
+    "agent_cli.log_readable": ("同步可读日志(.log)", "在输出 .jsonl 的同时同步生成便于直接阅读的同名 .log 文本日志"),
     # detector
     "detector.detector": ("检测模型", "气泡/文字框检测后端"),
     "detector.detection_size": ("检测分辨率", "检测前缩放到的目标尺寸，常用 1536 / 2048"),
@@ -146,6 +148,8 @@ QUICK_KEYS: tuple[str, ...] = (
     "agent_cli.delete_old_chat",
     "agent_cli.port",
     "agent_cli.cdp_port",
+    "agent_cli.log_detail",
+    "agent_cli.log_readable",
     "cli.overwrite",
     "cli.context_size",
     "detector.detector",
@@ -163,6 +167,7 @@ QUICK_KEYS: tuple[str, ...] = (
 CLI_CHOICES: dict[str, list[str]] = {
     "via": ["agent", "gemlatch", "api"],
     "preset": list(EXPORT_PRESETS.keys()),
+    "log_detail": ["standard", "detailed", "full"],
 }
 
 

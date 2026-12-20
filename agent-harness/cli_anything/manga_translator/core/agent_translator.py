@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
+import traceback
 from pathlib import Path
 from typing import Any, Optional
 
@@ -22,6 +24,10 @@ from cli_anything.manga_translator.core.gemlatch_translator import (
     find_missing_entries,
     load_prompt_instructions,
     resolve_default_prompt_file,
+)
+from cli_anything.manga_translator.core.run_logger import (
+    build_config_snapshot,
+    get_readable_log_path,
 )
 from cli_anything.manga_translator.core.glossary import (
     NEW_TERMS_END_MARKER,
@@ -332,7 +338,7 @@ def _build_batch_descriptor(
         turns = build_prev_context_turns(project, min(page_indices), context_size=ctx_size)
         prev_context_block = format_prev_context_block(turns)
 
-    return {
+    receipt = {
         "ok": True,
         "via": "agent",
         "self_translate": True,
@@ -353,7 +359,27 @@ def _build_batch_descriptor(
         "instructions": " ".join(part for part in (lb_hint, coherence_hint, glossary_hint) if part),
         "next_command": f'manga-translator-cli --json {proj_flag}translate agent-submit "{out_hint}"',
         "log_file": state.get("log_file", ""),
+        "readable_log_file": str(get_readable_log_path(Path(state["log_file"]))) if state.get("log_file") else "",
     }
+    state["current_batch_started_at"] = time.perf_counter()
+    log_path = Path(state["log_file"]) if state.get("log_file") else None
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "agent_batch_dispatched",
+            "batch": batch_idx + 1,
+            "total_batches": len(batches),
+            "pages": page_indices,
+            "region_count": len(expected_regions),
+            "cache_hits_in_batch": cache_hits,
+            "retry_missing": bool(retry_missing_info),
+            "source_tsv": tsv_text,
+            "matched_glossary": matched_glossary,
+            "previous_context": prev_context_block,
+            "multimodal_images": multimodal_images,
+        },
+    )
+    return receipt
 
 
 def _finalize_agent_session(
@@ -385,17 +411,10 @@ def _finalize_agent_session(
     sg.clear()
 
     log_path = Path(state["log_file"]) if state.get("log_file") else None
-    append_gemlatch_log(
-        log_path,
-        {
-            "event": "agent_session_end",
-            "aborted": aborted,
-            "completed_pages": len(state.get("completed_pages") or []),
-            "rendered_pages": len(state.get("rendered_paths") or []),
-            "extracted_terms_count": int(state.get("extracted_terms_count") or 0),
-            "saved_glossary_path": saved_glossary_path,
-        },
-    )
+    readable_log_file = str(get_readable_log_path(log_path)) if log_path else ""
+    started_at = state.get("session_started_at")
+    total_elapsed_ms = round((time.time() - float(started_at)) * 1000.0, 2) if started_at else None
+
     _cleanup_session_files(project)
     from cli_anything.manga_translator.core.manifest import audit_project_translations
 
@@ -405,6 +424,28 @@ def _finalize_agent_session(
         project,
         target_lang=str(state.get("target_lang") or "CHS"),
         page_indices=list(qa_selected) if isinstance(qa_selected, list) else None,
+    )
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "qa_audit",
+            "total_issues": int(qa_report.get("total_issues", 0)),
+            "empty_count": int(qa_report.get("empty_count", 0)),
+            "residual_kana_count": int(qa_report.get("residual_kana_count", 0)),
+            "issues": list(qa_report.get("issues") or []),
+        },
+    )
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "agent_session_end",
+            "aborted": aborted,
+            "completed_pages": len(state.get("completed_pages") or []),
+            "rendered_pages": len(state.get("rendered_paths") or []),
+            "extracted_terms_count": int(state.get("extracted_terms_count") or 0),
+            "saved_glossary_path": saved_glossary_path,
+            "total_elapsed_ms": total_elapsed_ms,
+        },
     )
 
     return {
@@ -418,6 +459,8 @@ def _finalize_agent_session(
         "extracted_terms_count": int(state.get("extracted_terms_count") or 0),
         "saved_glossary_path": saved_glossary_path,
         "log_file": state.get("log_file", ""),
+        "readable_log_file": readable_log_file,
+        "total_elapsed_ms": total_elapsed_ms,
         "qa_report": qa_report,
     }
 
@@ -545,6 +588,7 @@ def start_agent_session(
             "current_cached_patch": {},
             "partial_patch": {},
             "log_file": str(log_path) if log_path else "",
+            "session_started_at": time.time(),
         }
         append_gemlatch_log(
             log_path,
@@ -554,6 +598,9 @@ def start_agent_session(
                 "total_pages": len(selected_indices),
                 "batches": len(batches),
                 "batch_pages": pages_per_batch,
+                "target_lang": target_lang,
+                "prompt_file": resolved_prompt,
+                "config_snapshot": build_config_snapshot(repo_root=effective_root),
             },
         )
         if not batches:
@@ -627,6 +674,7 @@ def start_agent_session(
         "current_cached_patch": {},
         "partial_patch": {},
         "log_file": str(log_path) if log_path else "",
+        "session_started_at": time.time(),
     }
     append_gemlatch_log(
         log_path,
@@ -637,6 +685,9 @@ def start_agent_session(
             "batches": len(batches),
             "batch_pages": pages_per_batch,
             "daemon_idle_timeout": int(daemon_idle_timeout),
+            "target_lang": target_lang,
+            "prompt_file": resolved_prompt,
+            "config_snapshot": build_config_snapshot(repo_root=effective_root),
         },
     )
 
@@ -759,9 +810,14 @@ def submit_agent_batch(
     tsv_body = extracted_block if extracted_block is not None else translated_text
     incoming_patch = parse_patch_text(tsv_body)
 
+    batch_started_at = state.get("current_batch_started_at")
+    submit_t0 = time.perf_counter()
+    extracted_terms_in_batch: list[dict[str, Any]] = []
+
     if state.get("extract_glossary"):
         new_terms = parse_new_terms_block({"summary": translated_text})
         if new_terms:
+            extracted_terms_in_batch = list(new_terms)
             sg = SessionGlossary()
             sg.merge_terms(
                 [
@@ -818,6 +874,8 @@ def submit_agent_batch(
     used_daemon_render = False
     client: Optional[Any] = None
 
+    inpaint_elapsed_ms: Optional[float] = None
+    render_elapsed_ms: Optional[float] = None
     if state.get("concurrent"):
         client = _resolve_daemon_client(project, daemon_client)
         if client is not None and _safe_daemon_status(client) is not None:
@@ -832,19 +890,32 @@ def submit_agent_batch(
                         overwrite=bool(state.get("overwrite", True)),
                     )
                 used_daemon_render = True
-            except Exception:
+            except Exception as exc:
+                append_gemlatch_log(
+                    log_path,
+                    {
+                        "event": "daemon_enqueue_fallback",
+                        "batch": idx + 1,
+                        "pages": batch_pages_list,
+                        "error": str(exc),
+                        "traceback": traceback.format_exc(),
+                    },
+                )
                 client = None
                 used_daemon_render = False
 
     if not used_daemon_render:
         if state.get("inpaint"):
+            t_inp = time.perf_counter()
             run_inpaint(
                 project,
                 pages_spec=batch_spec,
                 overwrite=bool(state.get("overwrite", True)),
                 timeout_sec=int(state.get("timeout_sec") or 3600),
             )
+            inpaint_elapsed_ms = round((time.perf_counter() - t_inp) * 1000.0, 2)
         if not state.get("no_render"):
+            t_rnd = time.perf_counter()
             rnd_res = render(
                 project,
                 preset=str(state.get("preset") or "chinese_png"),
@@ -853,6 +924,7 @@ def submit_agent_batch(
                 overwrite=bool(state.get("overwrite", True)),
                 timeout_sec=int(state.get("timeout_sec") or 3600),
             )
+            render_elapsed_ms = round((time.perf_counter() - t_rnd) * 1000.0, 2)
             for item in rnd_res.get("items") or []:
                 if item.get("output_path"):
                     batch_rendered.append(item["output_path"])
@@ -862,6 +934,31 @@ def submit_agent_batch(
         if pidx not in state["completed_pages"]:
             state["completed_pages"].append(pidx)
 
+    # Build src -> dst mapping for readable/structured logs
+    translations_log: list[dict[str, Any]] = []
+    try:
+        src_lookup: dict[tuple[int, int], str] = {}
+        for item in expected_regions:
+            if isinstance(item, dict) and item.get("page") is not None and item.get("region") is not None:
+                src_lookup[(int(item["page"]), int(item["region"]))] = str(item.get("text") or "")
+        for pidx, rmap in sorted((final_patch.get("pages") or {}).items()):
+            for ridx, val in sorted((rmap or {}).items()):
+                dst = val.get("translation", "") if isinstance(val, dict) else str(val or "")
+                translations_log.append(
+                    {
+                        "id": f"P{pidx}R{ridx}",
+                        "src": src_lookup.get((int(pidx), int(ridx)), ""),
+                        "dst": dst,
+                    }
+                )
+    except Exception:
+        pass
+
+    batch_elapsed_ms = (
+        round((time.perf_counter() - float(batch_started_at)) * 1000.0, 2)
+        if batch_started_at
+        else round((time.perf_counter() - submit_t0) * 1000.0, 2)
+    )
     append_gemlatch_log(
         log_path,
         {
@@ -871,6 +968,12 @@ def submit_agent_batch(
             "regions_updated": apply_receipt.get("regions_updated", 0),
             "rendered": batch_rendered,
             "queued_to_daemon": used_daemon_render,
+            "elapsed_ms": batch_elapsed_ms,
+            "inpaint_elapsed_ms": inpaint_elapsed_ms,
+            "render_elapsed_ms": render_elapsed_ms,
+            "translated_text": translated_text,
+            "translations": translations_log,
+            "extracted_terms": extracted_terms_in_batch,
         },
     )
 

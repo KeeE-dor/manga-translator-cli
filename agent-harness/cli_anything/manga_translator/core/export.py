@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Optional
 
@@ -50,6 +51,12 @@ from cli_anything.manga_translator.core.manifest import (
     parse_patch_text,
 )
 from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
+from cli_anything.manga_translator.core.run_logger import (
+    build_config_snapshot,
+    build_translation_pairs,
+    format_missing_ids,
+    get_readable_log_path,
+)
 from cli_anything.manga_translator.utils.manga_backend import (
     PersistentBackendWorker,
     deep_merge_dict,
@@ -414,14 +421,17 @@ def run_concurrent_pipeline(
     )
     session_glossary = SessionGlossary()
     session_glossary.load_initial(glossary_file, repo_root=repo_root, extra_flat=extra_glossary)
+    session_t0 = time.monotonic()
     extracted_terms_count = 0
     saved_glossary_path = ""
     log_path = create_gemlatch_log_path("cli_pipeline", repo_root=repo_root)
+    readable_log_file = str(get_readable_log_path(log_path)) if log_path else ""
     worker_log_file = ""
     append_gemlatch_log(
         log_path,
         {
             "event": "session_start",
+            "via": norm_via,
             "concurrent": True,
             "total_pages": total_pages,
             "target_lang": target_lang,
@@ -433,12 +443,33 @@ def run_concurrent_pipeline(
             "max_retries": int(max_retries),
             "prompt_refresh_every": int(prompt_refresh_every),
             "preset": preset,
+            "config_snapshot": build_config_snapshot(repo_root=repo_root, engine_config=merged_cfg or None),
         },
     )
 
     project_lock = threading.Lock()
     stop_event = threading.Event()
     fatal_error: list[BaseException] = []
+    stage_elapsed_ms: dict[str, float] = {
+        "extract": 0.0,
+        "translate": 0.0,
+        "inpaint": 0.0,
+        "render": 0.0,
+        "qa": 0.0,
+    }
+
+    def _add_stage_ms(stage_name: str, ms: float) -> None:
+        with project_lock:
+            stage_elapsed_ms[stage_name] = stage_elapsed_ms.get(stage_name, 0.0) + float(ms)
+
+    def _extract_reply_meta(rep: Any) -> dict[str, Any]:
+        if not isinstance(rep, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k in ("provider", "model", "slot", "usage", "slot_attempts", "delete_old_chat_ok"):
+            if k in rep and rep[k] is not None:
+                out[k] = rep[k]
+        return out
 
     effective_ctx_size = (
         load_context_size_default(repo_root) if context_size is None else max(0, int(context_size))
@@ -455,16 +486,19 @@ def run_concurrent_pipeline(
     translate_queue: queue.Queue[Optional[int]] = queue.Queue()
     render_queue: queue.Queue[Optional[int]] = queue.Queue()
     skip_inpaint_pages: set[int] = set()
+    initial_page_states: dict[str, str] = {}
 
     for pidx in selected_indices:
         page = pages[pidx]
         has_json, regions = _page_has_json_and_regions(page)
         if not has_json:
             to_extract.append(pidx)
+            initial_page_states[str(pidx)] = "extract"
         elif _page_needs_translation(regions):
             if not regions:
                 skip_inpaint_pages.add(pidx)
             translate_queue.put(pidx)
+            initial_page_states[str(pidx)] = "translate_only"
         else:
             if not regions:
                 skip_inpaint_pages.add(pidx)
@@ -479,6 +513,19 @@ def run_concurrent_pipeline(
                 not no_render and (overwrite or not out_path.is_file())
             ) or (inpaint and regions and not page.get("inpainted_path")):
                 render_queue.put(pidx)
+                initial_page_states[str(pidx)] = "render_only"
+            else:
+                initial_page_states[str(pidx)] = "skip"
+
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "initial_scan",
+            "total_pages": total_pages,
+            "to_extract": list(to_extract),
+            "page_states": initial_page_states,
+        },
+    )
 
     def _apply_page_patch(pidx: int, page_patch_map: dict[int, Any]) -> None:
         merged_p: dict[str, Any] = {"dedup": {}, "pages": {pidx: page_patch_map}}
@@ -531,12 +578,15 @@ def run_concurrent_pipeline(
                 "ui_mode": ui_mode,
                 "attach_files": None,
             }
+            ctx_pages_fb: list[Any] = []
+            ctx_block_fb = ""
             if norm_via == "api":
                 if effective_ctx_size > 0:
                     with project_lock:
                         ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
                 else:
                     ctx_turns = []
+                ctx_pages_fb = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
                 sys_p, usr_p = build_api_prompts(
                     f_sub,
                     target_lang=target_lang,
@@ -570,40 +620,54 @@ def run_concurrent_pipeline(
                 if fpidx > 0 and effective_ctx_size > 0:
                     with project_lock:
                         ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
-                    ctx_block = format_prev_context_block(ctx_turns)
-                    if ctx_block:
-                        retry_task = f"{ctx_block}\n\n{retry_task}"
+                    ctx_pages_fb = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
+                    ctx_block_fb = format_prev_context_block(ctx_turns)
+                    if ctx_block_fb:
+                        retry_task = f"{ctx_block_fb}\n\n{retry_task}"
             real_send_count_ref[0] += 1
             old_url = active_chat_url_ref[0]
             if invoke_fn is _invoke_gemlatch and delete_old_chat and old_url:
                 retry_kwargs["delete_old_chat_url"] = old_url
-            append_gemlatch_log(
-                log_path,
-                {
-                    "event": "page_translate_request",
-                    "page": fpidx,
-                    "attempt": attempt,
-                    "region_count": f_sub.get("region_count", 0),
-                    "continue_chat": False,
-                    "include_guidelines": True,
-                    "prompt_chars": len(retry_task),
-                    "delete_old_chat_url": retry_kwargs.get("delete_old_chat_url"),
-                },
-            )
+            req_log_fb: dict[str, Any] = {
+                "event": "page_translate_request",
+                "stage": "single_page_fallback",
+                "page": fpidx,
+                "attempt": attempt,
+                "region_count": f_sub.get("region_count", 0),
+                "continue_chat": False,
+                "include_guidelines": True,
+                "prompt_chars": len(retry_task),
+                "prompt": retry_task,
+                "context_pages": ctx_pages_fb,
+                "previous_context": ctx_block_fb,
+                "matched_glossary": retry_glossary,
+                "delete_old_chat_url": retry_kwargs.get("delete_old_chat_url"),
+            }
+            if norm_via == "api":
+                req_log_fb["system_prompt"] = retry_kwargs.get("_api_system_prompt")
+            append_gemlatch_log(log_path, req_log_fb)
+            fb_t0 = time.monotonic()
             try:
                 retry_report = invoke_fn(binary, retry_task, **retry_kwargs)
                 if isinstance(retry_report, dict) and retry_report.get("chat_url"):
                     active_chat_url_ref[0] = str(retry_report["chat_url"])
             except GemlatchError as exc:
+                fb_elapsed_ms = round((time.monotonic() - fb_t0) * 1000.0, 2)
+                _add_stage_ms("translate", fb_elapsed_ms)
                 append_gemlatch_log(
                     log_path,
                     {
                         "event": "page_translate_error",
+                        "stage": "single_page_fallback",
                         "page": fpidx,
                         "attempt": attempt,
                         "exit_code": exc.exit_code,
                         "error": exc.error,
                         "message": str(exc)[:500],
+                        "elapsed_ms": fb_elapsed_ms,
+                        "details": exc.details,
+                        "delete_old_chat_ok": exc.details.get("delete_old_chat_ok") if isinstance(exc.details, dict) else None,
+                        "traceback": traceback.format_exc(),
                     },
                 )
                 if isinstance(exc.details, dict):
@@ -616,23 +680,36 @@ def run_concurrent_pipeline(
                     return False, page_patch_map, last_refusal
                 last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                 continue
+            fb_elapsed_ms = round((time.monotonic() - fb_t0) * 1000.0, 2)
+            _add_stage_ms("translate", fb_elapsed_ms)
+            fb_terms: list[dict[str, Any]] = []
             if use_extract_glossary:
-                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(retry_report))
+                fb_terms = parse_new_terms_block(retry_report)
+                extracted_terms_count += session_glossary.merge_terms(fb_terms)
             retry_block = extract_translation_block(retry_report)
             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
+            fb_raw_reply = str(retry_report.get("summary") or "") if isinstance(retry_report, dict) else ""
             if retry_refusal:
                 last_refusal = True
                 append_gemlatch_log(
                     log_path,
                     {
                         "event": "page_translate_response",
+                        "stage": "single_page_fallback",
                         "page": fpidx,
                         "attempt": attempt,
+                        "elapsed_ms": fb_elapsed_ms,
                         "has_block": False,
                         "missing_count": missing_info["missing_count"],
+                        "missing_ids": format_missing_ids(missing_info),
                         "refusal": True,
                         "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
-                        "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
+                        "reply_excerpt": fb_raw_reply[:600],
+                        "raw_reply": fb_raw_reply,
+                        "extracted_tsv": "",
+                        "translations": [],
+                        "extracted_terms": fb_terms,
+                        **_extract_reply_meta(retry_report),
                     },
                 )
                 continue
@@ -643,13 +720,21 @@ def run_concurrent_pipeline(
                 log_path,
                 {
                     "event": "page_translate_response",
+                    "stage": "single_page_fallback",
                     "page": fpidx,
                     "attempt": attempt,
+                    "elapsed_ms": fb_elapsed_ms,
                     "has_block": bool(retry_block),
                     "missing_count": missing_info["missing_count"],
+                    "missing_ids": format_missing_ids(missing_info),
                     "refusal": False,
                     "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
-                    "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
+                    "reply_excerpt": fb_raw_reply[:600],
+                    "raw_reply": fb_raw_reply,
+                    "extracted_tsv": retry_block or "",
+                    "translations": build_translation_pairs(f_sub, retry_patch),
+                    "extracted_terms": fb_terms,
+                    **_extract_reply_meta(retry_report),
                 },
             )
             if missing_info["missing_count"] == 0:
@@ -813,6 +898,8 @@ def run_concurrent_pipeline(
                 ]
                 batch_glossary = session_glossary.match_for_texts(batch_texts)
                 api_extra_kwargs: dict[str, Any] = {}
+                batch_ctx_pages: list[Any] = []
+                batch_ctx_block = ""
                 if norm_via == "api":
                     include_guidelines = True
                     if effective_ctx_size > 0:
@@ -820,6 +907,7 @@ def run_concurrent_pipeline(
                             ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
                     else:
                         ctx_turns = []
+                    batch_ctx_pages = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
                     sys_p, usr_p = build_api_prompts(
                         batch_obj,
                         target_lang=target_lang,
@@ -853,9 +941,10 @@ def run_concurrent_pipeline(
                     if (not continue_chat) and min(active_pages) > 0 and effective_ctx_size > 0:
                         with project_lock:
                             ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
-                        ctx_block = format_prev_context_block(ctx_turns)
-                        if ctx_block:
-                            task_text = f"{ctx_block}\n\n{task_text}"
+                        batch_ctx_pages = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
+                        batch_ctx_block = format_prev_context_block(ctx_turns)
+                        if batch_ctx_block:
+                            task_text = f"{batch_ctx_block}\n\n{task_text}"
                 with tempfile.TemporaryDirectory(prefix=f"mt_mm_b{active_pages[0]}_") as mm_dir:
                     attachments = (
                         _prepare_batch_attachments(
@@ -875,25 +964,32 @@ def run_concurrent_pipeline(
                         "attach_files": attachments or None,
                         **api_extra_kwargs,
                     }
-                    append_gemlatch_log(
-                        log_path,
-                        {
-                            "event": "page_translate_request",
-                            "page": active_pages[0],
-                            "pages": active_pages,
-                            "attempt": 0,
-                            "region_count": len(expected_page_regions),
-                            "continue_chat": bool(continue_chat),
-                            "include_guidelines": bool(include_guidelines),
-                            "prompt_chars": len(task_text),
-                            "attachments": len(attachments),
-                        },
-                    )
+                    req_log_main: dict[str, Any] = {
+                        "event": "page_translate_request",
+                        "page": active_pages[0],
+                        "pages": active_pages,
+                        "attempt": 0,
+                        "region_count": len(expected_page_regions),
+                        "continue_chat": bool(continue_chat),
+                        "include_guidelines": bool(include_guidelines),
+                        "prompt_chars": len(task_text),
+                        "prompt": task_text,
+                        "context_pages": batch_ctx_pages,
+                        "previous_context": batch_ctx_block,
+                        "matched_glossary": batch_glossary,
+                        "attachments": len(attachments),
+                    }
+                    if norm_via == "api":
+                        req_log_main["system_prompt"] = api_extra_kwargs.get("_api_system_prompt")
+                    append_gemlatch_log(log_path, req_log_main)
+                    tr_t0 = time.monotonic()
                     try:
                         report = invoke_fn(binary, task_text, **call_kwargs)
                         if isinstance(report, dict) and report.get("chat_url"):
                             active_chat_url_ref[0] = str(report["chat_url"])
                     except GemlatchError as exc:
+                        tr_elapsed_ms = round((time.monotonic() - tr_t0) * 1000.0, 2)
+                        _add_stage_ms("translate", tr_elapsed_ms)
                         append_gemlatch_log(
                             log_path,
                             {
@@ -904,6 +1000,10 @@ def run_concurrent_pipeline(
                                 "exit_code": exc.exit_code,
                                 "error": exc.error,
                                 "message": str(exc)[:500],
+                                "elapsed_ms": tr_elapsed_ms,
+                                "details": exc.details,
+                                "delete_old_chat_ok": exc.details.get("delete_old_chat_ok") if isinstance(exc.details, dict) else None,
+                                "traceback": traceback.format_exc(),
                             },
                         )
                         if isinstance(exc.details, dict):
@@ -916,14 +1016,19 @@ def run_concurrent_pipeline(
                             break
                         batch_refusal = batch_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                         report = {"summary": str(exc)}
+                    tr_elapsed_ms = round((time.monotonic() - tr_t0) * 1000.0, 2)
+                    _add_stage_ms("translate", tr_elapsed_ms)
 
+                main_terms: list[dict[str, Any]] = []
                 if use_extract_glossary:
-                    extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
+                    main_terms = parse_new_terms_block(report)
+                    extracted_terms_count += session_glossary.merge_terms(main_terms)
                 block = extract_translation_block(report)
                 page_patch = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
                 _merge_patch(gemlatch_patch, page_patch)
                 last_refusal = batch_refusal or ((not block) and _is_moderation_refusal(report))
                 missing_info = find_missing_entries(batch_obj, gemlatch_patch)
+                main_raw_reply = str(report.get("summary") or "") if isinstance(report, dict) else ""
                 append_gemlatch_log(
                     log_path,
                     {
@@ -931,11 +1036,18 @@ def run_concurrent_pipeline(
                         "page": active_pages[0],
                         "pages": active_pages,
                         "attempt": 0,
+                        "elapsed_ms": tr_elapsed_ms,
                         "has_block": bool(block),
                         "missing_count": missing_info["missing_count"],
+                        "missing_ids": format_missing_ids(missing_info),
                         "refusal": last_refusal,
                         "chat_url": report.get("chat_url") if isinstance(report, dict) else None,
-                        "reply_excerpt": str(report.get("summary") or "")[:600] if isinstance(report, dict) else "",
+                        "reply_excerpt": main_raw_reply[:600],
+                        "raw_reply": main_raw_reply,
+                        "extracted_tsv": block or "",
+                        "translations": build_translation_pairs(batch_obj, page_patch),
+                        "extracted_terms": main_terms,
+                        **_extract_reply_meta(report),
                     },
                 )
 
@@ -969,12 +1081,15 @@ def run_concurrent_pipeline(
                         "ui_mode": ui_mode,
                         "attach_files": None,
                     }
+                    br_ctx_pages: list[Any] = []
+                    br_ctx_block = ""
                     if norm_via == "api":
                         if effective_ctx_size > 0:
                             with project_lock:
                                 ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
                         else:
                             ctx_turns = []
+                        br_ctx_pages = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
                         sys_p, usr_p = build_api_prompts(
                             retry_batch_obj,
                             target_lang=target_lang,
@@ -1010,32 +1125,40 @@ def run_concurrent_pipeline(
                                 ctx_turns = build_prev_context_turns(
                                     project, min(active_pages), context_size=effective_ctx_size
                                 )
-                            ctx_block = format_prev_context_block(ctx_turns)
-                            if ctx_block:
-                                batch_retry_task = f"{ctx_block}\n\n{batch_retry_task}"
+                            br_ctx_pages = [t.get("page") for t in ctx_turns if isinstance(t, dict)]
+                            br_ctx_block = format_prev_context_block(ctx_turns)
+                            if br_ctx_block:
+                                batch_retry_task = f"{br_ctx_block}\n\n{batch_retry_task}"
                     if invoke_fn is _invoke_gemlatch and delete_old_chat and active_chat_url_ref[0]:
                         batch_retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
-                    append_gemlatch_log(
-                        log_path,
-                        {
-                            "event": "page_translate_request",
-                            "stage": "batch_refusal_retry",
-                            "page": active_pages[0],
-                            "pages": active_pages,
-                            "attempt": 1,
-                            "region_count": len(expected_page_regions),
-                            "continue_chat": False,
-                            "include_guidelines": True,
-                            "prompt_chars": len(batch_retry_task),
-                            "delete_old_chat_url": batch_retry_kwargs.get("delete_old_chat_url"),
-                        },
-                    )
+                    req_log_br: dict[str, Any] = {
+                        "event": "page_translate_request",
+                        "stage": "batch_refusal_retry",
+                        "page": active_pages[0],
+                        "pages": active_pages,
+                        "attempt": 1,
+                        "region_count": len(expected_page_regions),
+                        "continue_chat": False,
+                        "include_guidelines": True,
+                        "prompt_chars": len(batch_retry_task),
+                        "prompt": batch_retry_task,
+                        "context_pages": br_ctx_pages,
+                        "previous_context": br_ctx_block,
+                        "matched_glossary": retry_batch_glossary,
+                        "delete_old_chat_url": batch_retry_kwargs.get("delete_old_chat_url"),
+                    }
+                    if norm_via == "api":
+                        req_log_br["system_prompt"] = batch_retry_kwargs.get("_api_system_prompt")
+                    append_gemlatch_log(log_path, req_log_br)
                     retry_batch_refusal = False
+                    br_t0 = time.monotonic()
                     try:
                         br_report = invoke_fn(binary, batch_retry_task, **batch_retry_kwargs)
                         if isinstance(br_report, dict) and br_report.get("chat_url"):
                             active_chat_url_ref[0] = str(br_report["chat_url"])
                     except GemlatchError as exc:
+                        br_elapsed_ms = round((time.monotonic() - br_t0) * 1000.0, 2)
+                        _add_stage_ms("translate", br_elapsed_ms)
                         append_gemlatch_log(
                             log_path,
                             {
@@ -1047,6 +1170,10 @@ def run_concurrent_pipeline(
                                 "exit_code": exc.exit_code,
                                 "error": exc.error,
                                 "message": str(exc)[:500],
+                                "elapsed_ms": br_elapsed_ms,
+                                "details": exc.details,
+                                "delete_old_chat_ok": exc.details.get("delete_old_chat_ok") if isinstance(exc.details, dict) else None,
+                                "traceback": traceback.format_exc(),
                             },
                         )
                         if isinstance(exc.details, dict):
@@ -1059,13 +1186,18 @@ def run_concurrent_pipeline(
                             break
                         retry_batch_refusal = _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                         br_report = {"summary": str(exc)}
+                    br_elapsed_ms = round((time.monotonic() - br_t0) * 1000.0, 2)
+                    _add_stage_ms("translate", br_elapsed_ms)
+                    br_terms: list[dict[str, Any]] = []
                     if use_extract_glossary:
-                        extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(br_report))
+                        br_terms = parse_new_terms_block(br_report)
+                        extracted_terms_count += session_glossary.merge_terms(br_terms)
                     br_block = extract_translation_block(br_report)
                     br_patch = parse_patch_text(br_block) if br_block else {"dedup": {}, "pages": {}}
                     _merge_patch(gemlatch_patch, br_patch)
                     last_refusal = retry_batch_refusal or ((not br_block) and _is_moderation_refusal(br_report))
                     missing_info = find_missing_entries(batch_obj, gemlatch_patch)
+                    br_raw_reply = str(br_report.get("summary") or "") if isinstance(br_report, dict) else ""
                     append_gemlatch_log(
                         log_path,
                         {
@@ -1074,11 +1206,18 @@ def run_concurrent_pipeline(
                             "page": active_pages[0],
                             "pages": active_pages,
                             "attempt": 1,
+                            "elapsed_ms": br_elapsed_ms,
                             "has_block": bool(br_block),
                             "missing_count": missing_info["missing_count"],
+                            "missing_ids": format_missing_ids(missing_info),
                             "refusal": last_refusal,
                             "chat_url": br_report.get("chat_url") if isinstance(br_report, dict) else None,
-                            "reply_excerpt": str(br_report.get("summary") or "")[:600] if isinstance(br_report, dict) else "",
+                            "reply_excerpt": br_raw_reply[:600],
+                            "raw_reply": br_raw_reply,
+                            "extracted_tsv": br_block or "",
+                            "translations": build_translation_pairs(retry_batch_obj, br_patch),
+                            "extracted_terms": br_terms,
+                            **_extract_reply_meta(br_report),
                         },
                     )
                     missing_by_page = {p: [] for p in active_pages}
@@ -1156,6 +1295,8 @@ def run_concurrent_pipeline(
                             ]
                             retry_glossary = session_glossary.match_for_texts(subset_texts)
                             retry_extra_kwargs: dict[str, Any] = {}
+                            r_ctx_pages: list[Any] = []
+                            r_ctx_block = ""
                             if norm_via == "api":
                                 retry_sys_p, retry_usr_p = build_api_prompts(
                                     subset_batch,
@@ -1174,9 +1315,11 @@ def run_concurrent_pipeline(
                                 retry_extra_kwargs["_api_user_prompt"] = retry_usr_p
                                 if fpidx > 0 and effective_ctx_size > 0:
                                     with project_lock:
-                                        retry_extra_kwargs["_api_context_turns"] = build_prev_context_turns(
+                                        r_ctx_turns = build_prev_context_turns(
                                             project, fpidx, context_size=effective_ctx_size
                                         )
+                                    r_ctx_pages = [t.get("page") for t in r_ctx_turns if isinstance(t, dict)]
+                                    retry_extra_kwargs["_api_context_turns"] = r_ctx_turns
                             else:
                                 retry_task = _build_task_prompt(
                                     subset_batch,
@@ -1196,9 +1339,10 @@ def run_concurrent_pipeline(
                                         retry_ctx_turns = build_prev_context_turns(
                                             project, fpidx, context_size=effective_ctx_size
                                         )
-                                    retry_ctx_block = format_prev_context_block(retry_ctx_turns)
-                                    if retry_ctx_block:
-                                        retry_task = f"{retry_ctx_block}\n\n{retry_task}"
+                                    r_ctx_pages = [t.get("page") for t in retry_ctx_turns if isinstance(t, dict)]
+                                    r_ctx_block = format_prev_context_block(retry_ctx_turns)
+                                    if r_ctx_block:
+                                        retry_task = f"{r_ctx_block}\n\n{retry_task}"
                             real_send_count_ref[0] += 1
                             retry_kwargs = {
                                 "port": port,
@@ -1213,24 +1357,31 @@ def run_concurrent_pipeline(
                             }
                             if invoke_fn is _invoke_gemlatch and delete_old_chat and active_chat_url_ref[0]:
                                 retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
-                            append_gemlatch_log(
-                                log_path,
-                                {
-                                    "event": "page_translate_request",
-                                    "page": fpidx,
-                                    "attempt": retry_round,
-                                    "region_count": subset_batch.get("region_count", 0),
-                                    "continue_chat": False,
-                                    "include_guidelines": True,
-                                    "prompt_chars": len(retry_task),
-                                    "delete_old_chat_url": retry_kwargs.get("delete_old_chat_url"),
-                                },
-                            )
+                            req_log_r: dict[str, Any] = {
+                                "event": "page_translate_request",
+                                "page": fpidx,
+                                "attempt": retry_round,
+                                "region_count": subset_batch.get("region_count", 0),
+                                "continue_chat": False,
+                                "include_guidelines": True,
+                                "prompt_chars": len(retry_task),
+                                "prompt": retry_task,
+                                "context_pages": r_ctx_pages,
+                                "previous_context": r_ctx_block,
+                                "matched_glossary": retry_glossary,
+                                "delete_old_chat_url": retry_kwargs.get("delete_old_chat_url"),
+                            }
+                            if norm_via == "api":
+                                req_log_r["system_prompt"] = retry_kwargs.get("_api_system_prompt")
+                            append_gemlatch_log(log_path, req_log_r)
+                            rr_t0 = time.monotonic()
                             try:
                                 retry_report = invoke_fn(binary, retry_task, **retry_kwargs)
                                 if isinstance(retry_report, dict) and retry_report.get("chat_url"):
                                     active_chat_url_ref[0] = str(retry_report["chat_url"])
                             except GemlatchError as exc:
+                                rr_elapsed_ms = round((time.monotonic() - rr_t0) * 1000.0, 2)
+                                _add_stage_ms("translate", rr_elapsed_ms)
                                 append_gemlatch_log(
                                     log_path,
                                     {
@@ -1240,6 +1391,10 @@ def run_concurrent_pipeline(
                                         "exit_code": exc.exit_code,
                                         "error": exc.error,
                                         "message": str(exc)[:500],
+                                        "elapsed_ms": rr_elapsed_ms,
+                                        "details": exc.details,
+                                        "delete_old_chat_ok": exc.details.get("delete_old_chat_ok") if isinstance(exc.details, dict) else None,
+                                        "traceback": traceback.format_exc(),
                                     },
                                 )
                                 if isinstance(exc.details, dict):
@@ -1252,10 +1407,15 @@ def run_concurrent_pipeline(
                                     break
                                 last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                                 continue
+                            rr_elapsed_ms = round((time.monotonic() - rr_t0) * 1000.0, 2)
+                            _add_stage_ms("translate", rr_elapsed_ms)
+                            rr_terms: list[dict[str, Any]] = []
                             if use_extract_glossary:
-                                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(retry_report))
+                                rr_terms = parse_new_terms_block(retry_report)
+                                extracted_terms_count += session_glossary.merge_terms(rr_terms)
                             retry_block = extract_translation_block(retry_report)
                             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
+                            rr_raw_reply = str(retry_report.get("summary") or "") if isinstance(retry_report, dict) else ""
                             if retry_refusal:
                                 last_refusal = True
                                 append_gemlatch_log(
@@ -1264,11 +1424,18 @@ def run_concurrent_pipeline(
                                         "event": "page_translate_response",
                                         "page": fpidx,
                                         "attempt": retry_round,
+                                        "elapsed_ms": rr_elapsed_ms,
                                         "has_block": False,
                                         "missing_count": missing_info["missing_count"],
+                                        "missing_ids": format_missing_ids(missing_info),
                                         "refusal": True,
                                         "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
-                                        "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
+                                        "reply_excerpt": rr_raw_reply[:600],
+                                        "raw_reply": rr_raw_reply,
+                                        "extracted_tsv": "",
+                                        "translations": [],
+                                        "extracted_terms": rr_terms,
+                                        **_extract_reply_meta(retry_report),
                                     },
                                 )
                                 continue
@@ -1281,11 +1448,18 @@ def run_concurrent_pipeline(
                                     "event": "page_translate_response",
                                     "page": fpidx,
                                     "attempt": retry_round,
+                                    "elapsed_ms": rr_elapsed_ms,
                                     "has_block": bool(retry_block),
                                     "missing_count": missing_info["missing_count"],
+                                    "missing_ids": format_missing_ids(missing_info),
                                     "refusal": False,
                                     "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
-                                    "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
+                                    "reply_excerpt": rr_raw_reply[:600],
+                                    "raw_reply": rr_raw_reply,
+                                    "extracted_tsv": retry_block or "",
+                                    "translations": build_translation_pairs(subset_batch, retry_patch),
+                                    "extracted_terms": rr_terms,
+                                    **_extract_reply_meta(retry_report),
                                 },
                             )
 
@@ -1318,6 +1492,15 @@ def run_concurrent_pipeline(
                 if queue_exhausted:
                     break
         except BaseException as exc:
+            append_gemlatch_log(
+                log_path,
+                {
+                    "event": "pipeline_fatal_error",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
+            )
             fatal_error.append(exc)
             stop_event.set()
         finally:
@@ -1326,10 +1509,20 @@ def run_concurrent_pipeline(
                 try:
                     saved_p = session_glossary.save_to(default_name, repo_root=repo_root)
                     saved_glossary_path = str(saved_p)
-                except Exception:
+                except Exception as gl_exc:
                     saved_glossary_path = ""
+                    append_gemlatch_log(
+                        log_path,
+                        {
+                            "event": "save_glossary_error",
+                            "name": default_name,
+                            "error": str(gl_exc),
+                            "traceback": traceback.format_exc(),
+                        },
+                    )
             session_glossary.clear()
             if delete_old_chat and active_chat_url_ref[0] and invoke_fn is _invoke_gemlatch:
+                del_t0 = time.monotonic()
                 deleted_final = _delete_cdp_gemini_chat(cdp_port, active_chat_url_ref[0])
                 append_gemlatch_log(
                     log_path,
@@ -1337,6 +1530,7 @@ def run_concurrent_pipeline(
                         "event": "final_chat_cleanup",
                         "chat_url": active_chat_url_ref[0],
                         "deleted": deleted_final,
+                        "elapsed_ms": round((time.monotonic() - del_t0) * 1000.0, 2),
                     },
                 )
             render_queue.put(None)
@@ -1349,6 +1543,7 @@ def run_concurrent_pipeline(
             skip_inp = pidx in skip_inpaint_pages
         inpaint_failed = False
         if inpaint and has_json and regions and not skip_inp:
+            inp_t0 = time.monotonic()
             inp_res = worker.run_stage(
                 "inpaint",
                 [img_path],
@@ -1356,10 +1551,13 @@ def run_concurrent_pipeline(
                 overwrite=overwrite,
                 timeout_sec=timeout_sec,
             )
+            inp_elapsed_ms = round((time.monotonic() - inp_t0) * 1000.0, 2)
+            _add_stage_ms("inpaint", inp_elapsed_ms)
             items = inp_res.get("items") or []
-            if items and items[0].get("inpainted_path"):
+            item0 = items[0] if items and isinstance(items[0], dict) else {}
+            if item0.get("inpainted_path"):
                 with project_lock:
-                    pages[pidx]["inpainted_path"] = items[0]["inpainted_path"]
+                    pages[pidx]["inpainted_path"] = item0["inpainted_path"]
             if not inp_res.get("ok"):
                 inpaint_failed = True
                 reason = inp_res.get("error") or "inpaint_failed"
@@ -1367,10 +1565,40 @@ def run_concurrent_pipeline(
                     failed_pages.append({"page": pidx, "stage": "inpaint", "reason": reason})
                 append_gemlatch_log(
                     log_path,
-                    {"event": "page_inpaint_failed", "page": pidx, "reason": reason},
+                    {
+                        "event": "page_inpaint_failed",
+                        "page": pidx,
+                        "reason": reason,
+                        "elapsed_ms": inp_elapsed_ms,
+                        "mode": item0.get("mode"),
+                        "inpainter": item0.get("inpainter"),
+                        "solid_fill_pure_bubbles": item0.get("solid_fill_pure_bubbles"),
+                    },
                 )
+            else:
+                append_gemlatch_log(
+                    log_path,
+                    {
+                        "event": "page_inpaint",
+                        "page": pidx,
+                        "elapsed_ms": inp_elapsed_ms,
+                        "inpainted_path": item0.get("inpainted_path"),
+                        "skipped": bool(item0.get("skipped", False)),
+                        "mode": item0.get("mode"),
+                        "mask_is_refined": item0.get("mask_is_refined"),
+                        "inpainter": item0.get("inpainter"),
+                        "solid_fill_pure_bubbles": item0.get("solid_fill_pure_bubbles"),
+                    },
+                )
+        else:
+            skip_reason = "disabled" if not inpaint else ("no_json" if not has_json else "no_regions")
+            append_gemlatch_log(
+                log_path,
+                {"event": "page_inpaint_skipped", "page": pidx, "reason": skip_reason},
+            )
         if no_render:
             return
+        rnd_t0 = time.monotonic()
         rnd_res = worker.run_stage(
             "render",
             [img_path],
@@ -1381,8 +1609,11 @@ def run_concurrent_pipeline(
             output_format=effective_format,
             timeout_sec=timeout_sec,
         )
+        rnd_elapsed_ms = round((time.monotonic() - rnd_t0) * 1000.0, 2)
+        _add_stage_ms("render", rnd_elapsed_ms)
         items = rnd_res.get("items") or []
-        out_p = items[0].get("output_path") if items else None
+        rnd_item0 = items[0] if items and isinstance(items[0], dict) else {}
+        out_p = rnd_item0.get("output_path")
         if not out_p:
             expected = _expected_render_output_path(
                 img_path, preset_cfg, output_dir, effective_chinese, effective_format
@@ -1395,7 +1626,15 @@ def run_concurrent_pipeline(
                     failed_pages.append({"page": pidx, "stage": "render", "reason": reason})
             append_gemlatch_log(
                 log_path,
-                {"event": "page_render_failed", "page": pidx, "reason": reason},
+                {
+                    "event": "page_render_failed",
+                    "page": pidx,
+                    "reason": reason,
+                    "elapsed_ms": rnd_elapsed_ms,
+                    "renderer": rnd_item0.get("renderer"),
+                    "layout_mode": rnd_item0.get("layout_mode"),
+                    "font_family": rnd_item0.get("font_family"),
+                },
             )
             return
         if out_p:
@@ -1404,12 +1643,24 @@ def run_concurrent_pipeline(
             rendered_paths.append(out_p)
         rendered_pages += 1
         print(f"[pipeline] page {pidx + 1}/{total_pages} rendered -> {out_p or 'ok'}", file=sys.stderr)
-        append_gemlatch_log(log_path, {"event": "page_render", "page": pidx, "output_path": out_p})
+        append_gemlatch_log(
+            log_path,
+            {
+                "event": "page_render",
+                "page": pidx,
+                "output_path": out_p,
+                "elapsed_ms": rnd_elapsed_ms,
+                "renderer": rnd_item0.get("renderer"),
+                "layout_mode": rnd_item0.get("layout_mode"),
+                "font_family": rnd_item0.get("font_family"),
+            },
+        )
 
     def _do_extract_page(worker: Any, pidx: int) -> None:
         nonlocal extracted_pages
         with project_lock:
             img_path = str(pages[pidx]["image_path"])
+        ext_t0 = time.monotonic()
         ext_res = worker.run_stage(
             "extract",
             [img_path],
@@ -1417,23 +1668,47 @@ def run_concurrent_pipeline(
             overwrite=overwrite,
             timeout_sec=timeout_sec,
         )
+        ext_elapsed_ms = round((time.monotonic() - ext_t0) * 1000.0, 2)
+        _add_stage_ms("extract", ext_elapsed_ms)
         items = ext_res.get("items") or []
+        ext_item0 = items[0] if items and isinstance(items[0], dict) else {}
         with project_lock:
-            if items and items[0].get("json_path"):
-                pages[pidx]["json_path"] = items[0]["json_path"]
+            if ext_item0.get("json_path"):
+                pages[pidx]["json_path"] = ext_item0["json_path"]
             has_json, regs = _page_has_json_and_regions(pages[pidx])
             if not ext_res.get("ok") and not has_json:
                 reason = ext_res.get("error") or "extract_failed"
                 failed_pages.append({"page": pidx, "stage": "extract", "reason": reason})
                 append_gemlatch_log(
                     log_path,
-                    {"event": "page_extract_failed", "page": pidx, "reason": reason},
+                    {
+                        "event": "page_extract_failed",
+                        "page": pidx,
+                        "reason": reason,
+                        "elapsed_ms": ext_elapsed_ms,
+                        "detector": ext_item0.get("detector"),
+                        "ocr": ext_item0.get("ocr"),
+                    },
                 )
                 return
             if not regs:
                 skip_inpaint_pages.add(pidx)
+            resolved_json_path = pages[pidx].get("json_path")
         extracted_pages += 1
-        append_gemlatch_log(log_path, {"event": "page_extract", "page": pidx, "regions": len(regs)})
+        append_gemlatch_log(
+            log_path,
+            {
+                "event": "page_extract",
+                "page": pidx,
+                "regions": len(regs),
+                "regions_count": ext_item0.get("regions_count", len(regs)),
+                "elapsed_ms": ext_elapsed_ms,
+                "image_size": ext_item0.get("image_size"),
+                "detector": ext_item0.get("detector"),
+                "ocr": ext_item0.get("ocr"),
+                "json_path": resolved_json_path,
+            },
+        )
         translate_queue.put(pidx)
 
     translator_thread = threading.Thread(target=_gemlatch_worker, daemon=True)
@@ -1490,9 +1765,12 @@ def run_concurrent_pipeline(
             raise exc
         raise RuntimeError(str(exc)) from exc
 
+    qa_t0 = time.monotonic()
     with project_lock:
         refresh_project_pages(project)
         qa_report = audit_project_translations(project, target_lang=target_lang, page_indices=selected_indices)
+    qa_elapsed_ms = round((time.monotonic() - qa_t0) * 1000.0, 2)
+    _add_stage_ms("qa", qa_elapsed_ms)
 
     append_gemlatch_log(
         log_path,
@@ -1502,9 +1780,13 @@ def run_concurrent_pipeline(
             "total_issues": qa_report.get("total_issues", 0),
             "empty_count": qa_report.get("empty_count", 0),
             "residual_kana_count": qa_report.get("residual_kana_count", 0),
+            "elapsed_ms": qa_elapsed_ms,
+            "issues": qa_report.get("issues") or [],
         },
     )
 
+    total_elapsed_ms = round((time.monotonic() - session_t0) * 1000.0, 2)
+    avg_page_ms = round(total_elapsed_ms / max(1, total_pages), 2)
     append_gemlatch_log(
         log_path,
         {
@@ -1518,6 +1800,9 @@ def run_concurrent_pipeline(
             "extracted_terms_count": extracted_terms_count,
             "saved_glossary_path": saved_glossary_path,
             "worker_log_file": worker_log_file,
+            "total_elapsed_ms": total_elapsed_ms,
+            "stage_elapsed_ms": {k: round(v, 2) for k, v in stage_elapsed_ms.items()},
+            "avg_page_ms": avg_page_ms,
         },
     )
 
@@ -1536,6 +1821,7 @@ def run_concurrent_pipeline(
         "saved_glossary_path": saved_glossary_path,
         "rendered_paths": rendered_paths,
         "log_file": str(log_path) if log_path else "",
+        "readable_log_file": readable_log_file,
         "worker_log_file": worker_log_file,
         "qa_report": qa_report,
         "stages": {
@@ -1675,6 +1961,7 @@ def run_pipeline(
             config_overrides=config_overrides,
         )
 
+    serial_t0 = time.monotonic()
     summary: dict[str, Any] = {"ok": True, "via": mode, "stages": {}}
 
     if mode == "builtin":
@@ -1713,7 +2000,9 @@ def run_pipeline(
         summary["ok"] = bool(bt_res.get("ok"))
         return summary
 
+    ext_t0 = time.monotonic()
     ext_res = run_extract(effective_project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+    ext_elapsed_ms = round((time.monotonic() - ext_t0) * 1000.0, 2)
     summary["stages"]["extract"] = ext_res
     if not ext_res.get("ok"):
         summary["ok"] = False
@@ -1726,6 +2015,7 @@ def run_pipeline(
         "punct_skipped": manifest["punct_skipped"],
     }
 
+    cmd_elapsed_ms: Optional[float] = None
     if mode == "cmd":
         if not translate_cmd:
             first_page_dir = Path(project["pages"][0]["image_path"]).parent if project.get("pages") else Path.cwd()
@@ -1739,6 +2029,7 @@ def run_pipeline(
             summary["tsv"] = manifest["tsv"]
             return summary
 
+        cmd_t0 = time.monotonic()
         if manifest["tsv"].strip():
             try:
                 proc = subprocess.run(
@@ -1760,6 +2051,7 @@ def run_pipeline(
                     "error": str(exc),
                 }
                 return summary
+            cmd_elapsed_ms = round((time.monotonic() - cmd_t0) * 1000.0, 2)
             if proc.returncode != 0:
                 summary["ok"] = False
                 summary["stages"]["translate_cmd"] = {
@@ -1777,6 +2069,7 @@ def run_pipeline(
                 "pages": len(cmd_patch["pages"]),
             }
         else:
+            cmd_elapsed_ms = round((time.monotonic() - cmd_t0) * 1000.0, 2)
             cmd_patch = {"dedup": {}, "pages": {}}
             summary["stages"]["translate_cmd"] = {
                 "ok": True,
@@ -1871,29 +2164,86 @@ def run_pipeline(
         summary["stages"]["apply"] = apply_res
 
     qa_page_indices = parse_pages_spec(pages_spec, len(project.get("pages") or [])) if pages_spec else None
+    qa_t0 = time.monotonic()
     qa_report = audit_project_translations(project, target_lang=target_lang, page_indices=qa_page_indices)
+    qa_elapsed_ms = round((time.monotonic() - qa_t0) * 1000.0, 2)
     summary["qa_report"] = qa_report
     log_file_str = summary.get("log_file") or ""
-    if log_file_str:
+    if not log_file_str:
+        serial_log_path = create_gemlatch_log_path("cli_pipeline")
+        if serial_log_path is not None:
+            log_file_str = str(serial_log_path)
+            summary["log_file"] = log_file_str
+    serial_log_p = Path(log_file_str) if log_file_str else None
+    summary["readable_log_file"] = str(get_readable_log_path(serial_log_p)) if serial_log_p else ""
+
+    if serial_log_p is not None:
         append_gemlatch_log(
-            Path(log_file_str),
+            serial_log_p,
+            {
+                "event": "serial_extract",
+                "ok": bool(ext_res.get("ok")),
+                "processed": ext_res.get("processed", 0),
+                "failed": ext_res.get("failed", 0),
+                "elapsed_ms": ext_elapsed_ms,
+                "worker_log_file": ext_res.get("log_file", ""),
+            },
+        )
+        if mode == "cmd" and "translate_cmd" in summary["stages"]:
+            append_gemlatch_log(
+                serial_log_p,
+                {
+                    "event": "serial_translate_cmd",
+                    **summary["stages"]["translate_cmd"],
+                    "elapsed_ms": cmd_elapsed_ms,
+                },
+            )
+        append_gemlatch_log(
+            serial_log_p,
             {
                 "event": "qa_audit",
                 "ok": qa_report.get("ok"),
                 "total_issues": qa_report.get("total_issues", 0),
                 "empty_count": qa_report.get("empty_count", 0),
                 "residual_kana_count": qa_report.get("residual_kana_count", 0),
+                "elapsed_ms": qa_elapsed_ms,
+                "issues": qa_report.get("issues") or [],
             },
         )
 
     if inpaint:
+        inp_t0 = time.monotonic()
         inp_res = run_inpaint(effective_project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+        inp_elapsed_ms = round((time.monotonic() - inp_t0) * 1000.0, 2)
         summary["stages"]["inpaint"] = inp_res
+        if serial_log_p is not None:
+            append_gemlatch_log(
+                serial_log_p,
+                {
+                    "event": "serial_inpaint",
+                    "ok": bool(inp_res.get("ok")),
+                    "processed": inp_res.get("processed", 0),
+                    "failed": inp_res.get("failed", 0),
+                    "elapsed_ms": inp_elapsed_ms,
+                    "worker_log_file": inp_res.get("log_file", ""),
+                },
+            )
         if not inp_res.get("ok"):
             summary["ok"] = False
+            if serial_log_p is not None:
+                append_gemlatch_log(
+                    serial_log_p,
+                    {
+                        "event": "serial_pipeline_end",
+                        "ok": False,
+                        "via": mode,
+                        "total_elapsed_ms": round((time.monotonic() - serial_t0) * 1000.0, 2),
+                    },
+                )
             return summary
 
     if not no_render:
+        rnd_t0 = time.monotonic()
         rnd_res = render(
             effective_project,
             preset=preset,
@@ -1902,7 +2252,31 @@ def run_pipeline(
             overwrite=overwrite,
             timeout_sec=timeout_sec,
         )
+        rnd_elapsed_ms = round((time.monotonic() - rnd_t0) * 1000.0, 2)
         summary["stages"]["render"] = rnd_res
         summary["ok"] = bool(rnd_res.get("ok"))
+        if serial_log_p is not None:
+            append_gemlatch_log(
+                serial_log_p,
+                {
+                    "event": "serial_render",
+                    "ok": bool(rnd_res.get("ok")),
+                    "processed": rnd_res.get("processed", 0),
+                    "failed": rnd_res.get("failed", 0),
+                    "elapsed_ms": rnd_elapsed_ms,
+                    "worker_log_file": rnd_res.get("log_file", ""),
+                },
+            )
+
+    if serial_log_p is not None:
+        append_gemlatch_log(
+            serial_log_p,
+            {
+                "event": "serial_pipeline_end",
+                "ok": bool(summary.get("ok")),
+                "via": mode,
+                "total_elapsed_ms": round((time.monotonic() - serial_t0) * 1000.0, 2),
+            },
+        )
 
     return summary
