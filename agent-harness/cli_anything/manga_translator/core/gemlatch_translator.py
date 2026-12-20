@@ -1154,7 +1154,6 @@ def translate_via_gemlatch(
                         web_model=web_model,
                         ui_mode=ui_mode,
                         attach_files=batch_attachments or None,
-                        delete_old_chat_url=(active_chat_url if (delete_old_chat and batch_idx == 1) else None),
                     )
                     if isinstance(report, dict) and report.get("chat_url"):
                         active_chat_url = str(report["chat_url"])
@@ -1202,6 +1201,75 @@ def translate_via_gemlatch(
                 },
             )
             batch_pages_dict = batch.get("pages") or {}
+            if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0 and last_refusal:
+                br_glossary = session_glossary.match_for_texts(_batch_source_texts(batch))
+                br_task = _build_task_prompt(
+                    batch,
+                    target_lang=target_lang,
+                    prompt_instructions=prompt_instructions,
+                    glossary=br_glossary,
+                    batch_index=batch_idx,
+                    total_batches=len(batches),
+                    is_retry=True,
+                    include_guidelines=True,
+                    line_break_instructions=lb_instructions,
+                    multimodal=False,
+                    extract_glossary=use_extract_glossary,
+                )
+                first_batch_page = min(int(k) for k in batch_pages_dict.keys())
+                if first_batch_page > 0 and effective_ctx_size > 0:
+                    br_ctx_turns = build_prev_context_turns(project, first_batch_page, context_size=effective_ctx_size)
+                    br_ctx_block = format_prev_context_block(br_ctx_turns)
+                    if br_ctx_block:
+                        br_task = f"{br_ctx_block}\n\n{br_task}"
+                append_gemlatch_log(
+                    log_path,
+                    {
+                        "event": "batch_request",
+                        "stage": "batch_refusal_retry",
+                        "batch": batch_idx,
+                        "attempt": 1,
+                        "pages": sorted(batch_pages_dict.keys()),
+                        "region_count": batch.get("region_count", 0),
+                        "continue_chat": False,
+                        "include_guidelines": True,
+                        "prompt_chars": len(br_task),
+                        "delete_old_chat_url": active_chat_url if delete_old_chat else None,
+                    },
+                )
+                br_refusal = False
+                try:
+                    br_report = _invoke_gemlatch(
+                        binary,
+                        br_task,
+                        port=port,
+                        cdp_port=cdp_port,
+                        timeout_sec=timeout_sec,
+                        continue_chat=False,
+                        mention=mention,
+                        web_model=web_model,
+                        ui_mode=ui_mode,
+                        delete_old_chat_url=(active_chat_url if delete_old_chat else None),
+                    )
+                    if isinstance(br_report, dict) and br_report.get("chat_url"):
+                        active_chat_url = str(br_report["chat_url"])
+                except GemlatchError as exc:
+                    if isinstance(exc.details, dict):
+                        rep = exc.details.get("report")
+                        if isinstance(rep, dict) and rep.get("chat_url"):
+                            active_chat_url = str(rep["chat_url"])
+                    if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
+                        raise
+                    br_refusal = _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
+                    br_report = {"summary": str(exc)}
+                if use_extract_glossary:
+                    extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(br_report))
+                br_block = extract_translation_block(br_report)
+                br_patch = parse_patch_text(br_block) if br_block else {"dedup": {}, "pages": {}}
+                _merge_patch(batch_patch, br_patch)
+                _merge_patch(combined_patch, br_patch)
+                last_refusal = br_refusal or ((not br_block) and _is_moderation_refusal(br_report))
+                missing_info = find_missing_entries(batch, batch_patch)
             if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0:
                 missing_pairs = {(int(p[0]), int(p[1])) for p in (missing_info.get("missing_regions") or [])}
                 fallback_pages = [pidx for pidx in sorted(batch_pages_dict.keys()) if any((pidx, int(rid)) in missing_pairs for rid, _ in batch_pages_dict[pidx])]
@@ -1248,6 +1316,11 @@ def translate_via_gemlatch(
                                 line_break_instructions=lb_instructions,
                                 extract_glossary=use_extract_glossary,
                             )
+                            if fpidx > 0 and effective_ctx_size > 0:
+                                f_ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
+                                f_ctx_block = format_prev_context_block(f_ctx_turns)
+                                if f_ctx_block:
+                                    f_task = f"{f_ctx_block}\n\n{f_task}"
                             try:
                                 f_report = _invoke_gemlatch(
                                     binary,
@@ -1319,6 +1392,12 @@ def translate_via_gemlatch(
                         line_break_instructions=lb_instructions,
                         extract_glossary=use_extract_glossary,
                     )
+                    subset_page_keys = sorted(int(k) for k in (subset_batch.get("pages") or {}).keys())
+                    if subset_page_keys and min(subset_page_keys) > 0 and effective_ctx_size > 0:
+                        r_ctx_turns = build_prev_context_turns(project, min(subset_page_keys), context_size=effective_ctx_size)
+                        r_ctx_block = format_prev_context_block(r_ctx_turns)
+                        if r_ctx_block:
+                            retry_task = f"{r_ctx_block}\n\n{retry_task}"
                     append_gemlatch_log(
                         log_path,
                         {

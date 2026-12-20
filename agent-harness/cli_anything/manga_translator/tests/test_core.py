@@ -3356,5 +3356,78 @@ def test_doctor_active_config_deps_checks(tmp_path: Path, monkeypatch) -> None:
     assert res_ok["status"] == "ok"
 
 
+def test_doctor_check_gemlatch_calls_health_with_port_only(monkeypatch) -> None:
+    from cli_anything.manga_translator.core import doctor as doctor_mod
+
+    seen: dict[str, Any] = {}
+
+    def _fake_health(port: int = 3006, timeout_sec: float = 5.0) -> dict[str, Any]:
+        seen["port"] = port
+        return {"ok": True, "url": f"http://127.0.0.1:{port}/health"}
+
+    monkeypatch.setattr(doctor_mod, "find_gemlatch_binary", lambda _b=None: "/usr/bin/gemlatch")
+    monkeypatch.setattr(doctor_mod, "check_gemlatch_health", _fake_health)
+    res = doctor_mod._check_gemlatch({"via": "gemlatch", "port": 3100, "cdp_port": 9444})
+    assert res["status"] == "ok"
+    assert seen["port"] == 3100
+
+
+def test_config_cli_set_rejects_deprecated_key() -> None:
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.manga_translator_cli import cli
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["config", "cli-set", "target_lang", "ENG"])
+    assert result.exit_code != 0
+    assert "engine-set translator.target_lang" in result.output
+
+
+def test_config_ui_post_origin_and_content_length_guards(tmp_path: Path) -> None:
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from cli_anything.manga_translator.core.config_ui import _make_handler
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(fake_repo))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Cross-origin POST rejected with 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/reset", body="{}", headers={"Origin": "http://evil.example", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        # Negative Content-Length rejected with 400
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("POST", "/api/config")
+        conn.putheader("Content-Length", "-1")
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 400
+
+        # Oversized Content-Length rejected with 413
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("POST", "/api/config")
+        conn.putheader("Content-Length", str(4 * 1024 * 1024 + 1))
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 413
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 
 

@@ -532,11 +532,11 @@ def run_concurrent_pipeline(
                 "attach_files": None,
             }
             if norm_via == "api":
-                ctx_turns = (
-                    build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
-                    if effective_ctx_size > 0
-                    else []
-                )
+                if effective_ctx_size > 0:
+                    with project_lock:
+                        ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
+                else:
+                    ctx_turns = []
                 sys_p, usr_p = build_api_prompts(
                     f_sub,
                     target_lang=target_lang,
@@ -568,7 +568,8 @@ def run_concurrent_pipeline(
                     extract_glossary=use_extract_glossary,
                 )
                 if fpidx > 0 and effective_ctx_size > 0:
-                    ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
+                    with project_lock:
+                        ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
                     ctx_block = format_prev_context_block(ctx_turns)
                     if ctx_block:
                         retry_task = f"{ctx_block}\n\n{retry_task}"
@@ -810,11 +811,11 @@ def run_concurrent_pipeline(
                 api_extra_kwargs: dict[str, Any] = {}
                 if norm_via == "api":
                     include_guidelines = True
-                    ctx_turns = (
-                        build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
-                        if effective_ctx_size > 0
-                        else []
-                    )
+                    if effective_ctx_size > 0:
+                        with project_lock:
+                            ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
+                    else:
+                        ctx_turns = []
                     sys_p, usr_p = build_api_prompts(
                         batch_obj,
                         target_lang=target_lang,
@@ -846,7 +847,8 @@ def run_concurrent_pipeline(
                         extract_glossary=use_extract_glossary,
                     )
                     if (not continue_chat) and min(active_pages) > 0 and effective_ctx_size > 0:
-                        ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
+                        with project_lock:
+                            ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
                         ctx_block = format_prev_context_block(ctx_turns)
                         if ctx_block:
                             task_text = f"{ctx_block}\n\n{task_text}"
@@ -869,8 +871,6 @@ def run_concurrent_pipeline(
                         "attach_files": attachments or None,
                         **api_extra_kwargs,
                     }
-                    if invoke_fn is _invoke_gemlatch and delete_old_chat and real_send_count == 1 and active_chat_url_ref[0]:
-                        call_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
                     append_gemlatch_log(
                         log_path,
                         {
@@ -966,11 +966,11 @@ def run_concurrent_pipeline(
                         "attach_files": None,
                     }
                     if norm_via == "api":
-                        ctx_turns = (
-                            build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
-                            if effective_ctx_size > 0
-                            else []
-                        )
+                        if effective_ctx_size > 0:
+                            with project_lock:
+                                ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
+                        else:
+                            ctx_turns = []
                         sys_p, usr_p = build_api_prompts(
                             retry_batch_obj,
                             target_lang=target_lang,
@@ -1002,9 +1002,10 @@ def run_concurrent_pipeline(
                             extract_glossary=use_extract_glossary,
                         )
                         if min(active_pages) > 0 and effective_ctx_size > 0:
-                            ctx_turns = build_prev_context_turns(
-                                project, min(active_pages), context_size=effective_ctx_size
-                            )
+                            with project_lock:
+                                ctx_turns = build_prev_context_turns(
+                                    project, min(active_pages), context_size=effective_ctx_size
+                                )
                             ctx_block = format_prev_context_block(ctx_turns)
                             if ctx_block:
                                 batch_retry_task = f"{ctx_block}\n\n{batch_retry_task}"
@@ -1168,9 +1169,10 @@ def run_concurrent_pipeline(
                                 retry_extra_kwargs["_api_system_prompt"] = retry_sys_p
                                 retry_extra_kwargs["_api_user_prompt"] = retry_usr_p
                                 if fpidx > 0 and effective_ctx_size > 0:
-                                    retry_extra_kwargs["_api_context_turns"] = build_prev_context_turns(
-                                        project, fpidx, context_size=effective_ctx_size
-                                    )
+                                    with project_lock:
+                                        retry_extra_kwargs["_api_context_turns"] = build_prev_context_turns(
+                                            project, fpidx, context_size=effective_ctx_size
+                                        )
                             else:
                                 retry_task = _build_task_prompt(
                                     subset_batch,
@@ -1186,9 +1188,10 @@ def run_concurrent_pipeline(
                                     extract_glossary=use_extract_glossary,
                                 )
                                 if fpidx > 0 and effective_ctx_size > 0:
-                                    retry_ctx_turns = build_prev_context_turns(
-                                        project, fpidx, context_size=effective_ctx_size
-                                    )
+                                    with project_lock:
+                                        retry_ctx_turns = build_prev_context_turns(
+                                            project, fpidx, context_size=effective_ctx_size
+                                        )
                                     retry_ctx_block = format_prev_context_block(retry_ctx_turns)
                                     if retry_ctx_block:
                                         retry_task = f"{retry_ctx_block}\n\n{retry_task}"
@@ -1339,8 +1342,9 @@ def run_concurrent_pipeline(
         with project_lock:
             img_path = str(pages[pidx]["image_path"])
             has_json, regions = _page_has_json_and_regions(pages[pidx])
+            skip_inp = pidx in skip_inpaint_pages
         inpaint_failed = False
-        if inpaint and has_json and regions and pidx not in skip_inpaint_pages:
+        if inpaint and has_json and regions and not skip_inp:
             inp_res = worker.run_stage(
                 "inpaint",
                 [img_path],
@@ -1355,7 +1359,8 @@ def run_concurrent_pipeline(
             if not inp_res.get("ok"):
                 inpaint_failed = True
                 reason = inp_res.get("error") or "inpaint_failed"
-                failed_pages.append({"page": pidx, "stage": "inpaint", "reason": reason})
+                with project_lock:
+                    failed_pages.append({"page": pidx, "stage": "inpaint", "reason": reason})
                 append_gemlatch_log(
                     log_path,
                     {"event": "page_inpaint_failed", "page": pidx, "reason": reason},
@@ -1382,7 +1387,8 @@ def run_concurrent_pipeline(
         if not rnd_res.get("ok") and out_p is None:
             reason = rnd_res.get("error") or "render_failed"
             if not inpaint_failed:
-                failed_pages.append({"page": pidx, "stage": "render", "reason": reason})
+                with project_lock:
+                    failed_pages.append({"page": pidx, "stage": "render", "reason": reason})
             append_gemlatch_log(
                 log_path,
                 {"event": "page_render_failed", "page": pidx, "reason": reason},
@@ -1680,12 +1686,12 @@ def run_pipeline(
                 summary["ok"] = bool(ext_res.get("ok"))
             return summary
         if inpaint:
-            inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+            inp_res = run_inpaint(effective_project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
             summary["stages"]["inpaint"] = inp_res
         preset_cfg = EXPORT_PRESETS.get(preset, EXPORT_PRESETS["chinese_png"])
         effective_chinese = False if output_dir else preset_cfg["save_to_chinese_dir"]
         overrides = deep_merge_dict(
-            project.get("config_overrides") or {},
+            effective_project.get("config_overrides") or {},
             {"translator": {"target_lang": target_lang}},
         )
         bt_res = run_backend_stage(
@@ -1703,7 +1709,7 @@ def run_pipeline(
         summary["ok"] = bool(bt_res.get("ok"))
         return summary
 
-    ext_res = run_extract(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+    ext_res = run_extract(effective_project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
     summary["stages"]["extract"] = ext_res
     if not ext_res.get("ok"):
         summary["ok"] = False
@@ -1877,7 +1883,7 @@ def run_pipeline(
         )
 
     if inpaint:
-        inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+        inp_res = run_inpaint(effective_project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
         summary["stages"]["inpaint"] = inp_res
         if not inp_res.get("ok"):
             summary["ok"] = False
@@ -1885,7 +1891,7 @@ def run_pipeline(
 
     if not no_render:
         rnd_res = render(
-            project,
+            effective_project,
             preset=preset,
             output_dir=output_dir,
             pages_spec=pages_spec,

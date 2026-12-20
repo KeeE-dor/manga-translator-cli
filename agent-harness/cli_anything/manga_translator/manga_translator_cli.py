@@ -25,6 +25,7 @@ from cli_anything.manga_translator.core.api_translator import (
 )
 from cli_anything.manga_translator.core.cli_config import (
     DEFAULT_CLI_CONFIG,
+    DEPRECATED_AGENT_CLI_KEYS,
     GEMLATCH_ONLY_OPTIONS,
     get_cli_config_paths,
     load_cli_config,
@@ -504,6 +505,17 @@ def config_cli_set(state: _CliState, key: str, value: str) -> None:
             cfg["via"] = "agent"
         elif cfg.get("via") == "agent":
             cfg["via"] = "gemlatch"
+    elif key in DEPRECATED_AGENT_CLI_KEYS:
+        engine_target = {
+            "target_lang": "translator.target_lang",
+            "semantic_linebreak": "render.semantic_linebreak",
+            "extract_glossary": "translator.extract_glossary",
+            "overwrite": "cli.overwrite",
+            "context_size": "cli.context_size",
+        }.get(key, key)
+        raise click.UsageError(
+            f"CLI key '{key}' has moved to engine config. Use `manga-translator-cli config engine-set {engine_target} <value>` instead."
+        )
     else:
         cfg[key] = parsed
     cfg.pop("self_translate", None)

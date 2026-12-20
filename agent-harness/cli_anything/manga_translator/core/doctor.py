@@ -334,7 +334,7 @@ def _check_gemlatch(cli_cfg: dict[str, Any]) -> dict[str, Any]:
             fix_hint="Install gemlatch or switch default mode with: manga-translator-cli config cli-set via agent",
         )
     try:
-        health = check_gemlatch_health(port=port, cdp_port=cdp_port, gemlatch_bin=binary)
+        health = check_gemlatch_health(port=port)
         if health.get("ok"):
             return _make_check(
                 "gemlatch",

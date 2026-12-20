@@ -9,6 +9,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from cli_anything.manga_translator.core.cli_config import (
     DEFAULT_CLI_CONFIG,
@@ -324,10 +325,40 @@ def _make_handler(repo_root: Path):
                 return
             self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
+        def _is_allowed_local_origin(self, raw_url: Optional[str]) -> bool:
+            if not raw_url:
+                return True
+            try:
+                parsed = urlparse(raw_url)
+            except Exception:
+                return False
+            return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            origin = self.headers.get("Origin")
+            referer = self.headers.get("Referer")
+            if (origin and not self._is_allowed_local_origin(origin)) or (
+                not origin and referer and not self._is_allowed_local_origin(referer)
+            ):
+                self._send_json({"ok": False, "error": "禁止跨站请求 (Origin/Referer 不合法)"}, status=HTTPStatus.FORBIDDEN)
+                return
+            max_body_bytes = 4 * 1024 * 1024
             try:
                 length = int(self.headers.get("Content-Length") or "0")
+            except Exception as exc:
+                self._send_json({"ok": False, "error": f"无效 Content-Length: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if length < 0:
+                self._send_json({"ok": False, "error": "Content-Length 不能为负数"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if length > max_body_bytes:
+                self._send_json(
+                    {"ok": False, "error": f"请求体过大 (最大 {max_body_bytes} 字节)"},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            try:
                 raw_body = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw_body.decode("utf-8"))
             except Exception as exc:
@@ -792,6 +823,15 @@ function fmtVal(v) {
   return String(v);
 }
 
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function isOptional(typeStr) {
   return String(typeStr || "").startsWith("Optional[");
 }
@@ -812,7 +852,7 @@ function renderNav() {
     const modCount = items.filter((p) => !sameVal(getVal(p.name), p.default)).length;
     const div = document.createElement("div");
     div.className = "nav-item" + (activeSection === sec.id && !searchTerm ? " active" : "");
-    div.innerHTML = `<span>${sec.label}</span><span class="badge ${modCount ? "dirty" : ""}">${modCount ? modCount + "/" : ""}${items.length}</span>`;
+    div.innerHTML = `<span>${escHtml(sec.label)}</span><span class="badge ${modCount ? "dirty" : ""}">${modCount ? modCount + "/" : ""}${items.length}</span>`;
     div.onclick = () => {
       activeSection = sec.id;
       if (searchTerm) {
@@ -901,8 +941,12 @@ function makeControl(param) {
         onChanged(opt ? null : param.default);
         return;
       }
-      const num = bt === "int" ? parseInt(raw, 10) : parseFloat(raw);
-      if (!Number.isNaN(num)) onChanged(num);
+      if (bt === "int") {
+        if (/^-?\d+$/.test(raw)) onChanged(parseInt(raw, 10));
+      } else {
+        const num = parseFloat(raw);
+        if (!Number.isNaN(num)) onChanged(num);
+      }
     };
     wrap.appendChild(inp);
   } else {
@@ -957,10 +1001,10 @@ function renderMain() {
   const head = document.createElement("div");
   head.className = "section-head";
   if (q) {
-    head.innerHTML = `<h2>搜索结果：${q}</h2><p>匹配到 ${items.length} 个参数</p>`;
+    head.innerHTML = `<h2>搜索结果：${escHtml(q)}</h2><p>匹配到 ${items.length} 个参数</p>`;
   } else {
     const meta = schema.sections.find((s) => s.id === activeSection) || { label: activeSection, description: "" };
-    head.innerHTML = `<h2>${meta.label}</h2><p>${meta.description}（共 ${items.length} 项）</p>`;
+    head.innerHTML = `<h2>${escHtml(meta.label)}</h2><p>${escHtml(meta.description)}（共 ${items.length} 项）</p>`;
   }
   main.appendChild(head);
 
@@ -982,17 +1026,17 @@ function renderMain() {
     card.innerHTML = `
       <div class="card-top">
         <div>
-          <div class="card-title">${p.label}</div>
-          <div class="card-key">${p.name}</div>
+          <div class="card-title">${escHtml(p.label)}</div>
+          <div class="card-key">${escHtml(p.name)}</div>
         </div>
-        <span class="type-tag">${p.type}</span>
+        <span class="type-tag">${escHtml(p.type)}</span>
       </div>
-      ${p.description ? `<div class="card-desc">${p.description}</div>` : ""}
+      ${p.description ? `<div class="card-desc">${escHtml(p.description)}</div>` : ""}
     `;
     card.appendChild(makeControl(p));
     const meta = document.createElement("div");
     meta.className = "card-meta";
-    meta.innerHTML = `<span>默认: ${fmtVal(p.default)}</span><span data-cur>当前: ${fmtVal(cur)}</span>`;
+    meta.innerHTML = `<span>默认: ${escHtml(fmtVal(p.default))}</span><span data-cur>当前: ${escHtml(fmtVal(cur))}</span>`;
     card.appendChild(meta);
     grid.appendChild(card);
   }
@@ -1073,7 +1117,7 @@ async function init() {
     renderNav();
     renderMain();
   } catch (err) {
-    $("main").innerHTML = `<div class="empty">加载失败：${err.message}</div>`;
+    $("main").innerHTML = `<div class="empty">加载失败：${escHtml(err.message)}</div>`;
   }
 }
 
@@ -1104,7 +1148,7 @@ $("importFile").addEventListener("change", async (e) => {
   if (!file) return;
   try {
     const parsed = JSON.parse(await file.text());
-    if (!parsed || typeof parsed !== "object") throw new Error("根节点必须是对象");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("根节点必须是对象");
     workingConfig = parsed;
     renderNav();
     renderMain();
