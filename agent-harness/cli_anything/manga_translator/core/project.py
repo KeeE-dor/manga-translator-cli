@@ -342,14 +342,18 @@ def parse_pages_spec(spec: Optional[str], total_pages: int) -> list[int]:
             continue
         if "-" in part:
             bounds = part.split("-", 1)
-            start = int(bounds[0].strip())
-            end = int(bounds[1].strip())
+            left, right = bounds[0].strip(), bounds[1].strip()
+            if not left.isdigit() or not right.isdigit():
+                raise ValueError(f"Invalid page range '{part}' in specification '{spec}'. Expected non-negative integers.")
+            start, end = int(left), int(right)
             if start > end:
                 start, end = end, start
             for idx in range(start, end + 1):
                 if 0 <= idx < total_pages:
                     indices.add(idx)
         else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid page index '{part}' in specification '{spec}'. Expected non-negative integer.")
             idx = int(part)
             if 0 <= idx < total_pages:
                 indices.add(idx)

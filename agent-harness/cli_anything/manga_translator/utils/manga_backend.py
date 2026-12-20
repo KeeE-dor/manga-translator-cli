@@ -81,7 +81,13 @@ def _load_config_dict(repo_root: Path, overrides: dict) -> dict:
             loaded = json.load(handle)
         if isinstance(loaded, dict):
             base_cfg = loaded
-    return _deep_merge(base_cfg, overrides)
+    merged = _deep_merge(base_cfg, overrides)
+    explicit_verbose = isinstance(overrides, dict) and isinstance(overrides.get("cli"), dict) and "verbose" in overrides["cli"]
+    if not explicit_verbose:
+        merged.setdefault("cli", {})
+        if isinstance(merged["cli"], dict):
+            merged["cli"]["verbose"] = False
+    return merged
 
 
 def _build_translator_config(cfg_dict: dict):
@@ -759,7 +765,13 @@ def _load_config_dict(repo_root: Path, overrides: dict) -> dict:
             loaded = json.load(handle)
         if isinstance(loaded, dict):
             base_cfg = loaded
-    return _deep_merge(base_cfg, overrides)
+    merged = _deep_merge(base_cfg, overrides)
+    explicit_verbose = isinstance(overrides, dict) and isinstance(overrides.get("cli"), dict) and "verbose" in overrides["cli"]
+    if not explicit_verbose:
+        merged.setdefault("cli", {})
+        if isinstance(merged["cli"], dict):
+            merged["cli"]["verbose"] = False
+    return merged
 
 
 def _build_translator_config(cfg_dict: dict):
@@ -1395,7 +1407,6 @@ def find_gemlatch_binary(explicit: Optional[str] = None) -> str:
         Path.home() / ".cargo" / "bin",
         Path.home() / ".local" / "bin",
         Path.home() / "bin",
-        Path.cwd(),
     )
     for directory in search_dirs:
         for name in names:

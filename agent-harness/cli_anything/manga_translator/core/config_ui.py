@@ -568,8 +568,18 @@ def _make_handler(repo_root: Path):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _is_allowed_local_host(self) -> bool:
+            host = str(self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            hostname = host.split(":", 1)[0]
+            return hostname in {"127.0.0.1", "localhost"}
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if not self._is_allowed_local_host():
+                self._send_json({"ok": False, "error": "禁止非本地 Host 访问 (DNS rebinding 防护)"}, status=HTTPStatus.FORBIDDEN)
+                return
             if path in {"/", "/index.html"}:
                 self._send_html(render_config_ui_html(embedded_schema=None))
                 return
@@ -577,6 +587,10 @@ def _make_handler(repo_root: Path):
                 self._send_json(build_config_ui_schema(repo_root))
                 return
             if path == "/api/config":
+                origin = self.headers.get("Origin")
+                if origin and not self._is_allowed_local_origin(origin):
+                    self._send_json({"ok": False, "error": "禁止跨站读取配置"}, status=HTTPStatus.FORBIDDEN)
+                    return
                 full = load_engine_config(repo_root)
                 full["agent_cli"] = load_cli_config(repo_root)
                 self._send_json({"ok": True, "config": full})
@@ -594,6 +608,9 @@ def _make_handler(repo_root: Path):
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if not self._is_allowed_local_host():
+                self._send_json({"ok": False, "error": "禁止非本地 Host 访问 (DNS rebinding 防护)"}, status=HTTPStatus.FORBIDDEN)
+                return
             origin = self.headers.get("Origin")
             referer = self.headers.get("Referer")
             if (origin and not self._is_allowed_local_origin(origin)) or (

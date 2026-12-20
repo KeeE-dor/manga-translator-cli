@@ -408,6 +408,19 @@ def _check_active_config_deps(root: Optional[Path], cli_cfg: dict[str, Any]) -> 
             hints.append(f"Set {key_name} to null (default system_prompt_hq.yaml) or copy the file to {resolved}.")
     details["missing_prompts"] = missing_prompts
 
+    # Also verify default built-in prompt files exist when no custom override is set
+    if root is not None:
+        if not str(cli_cfg.get("prompt_file") or "").strip():
+            default_hq = root / "dict" / "system_prompt_hq.yaml"
+            if not default_hq.is_file():
+                errors.append(f"Missing default prompt file: {default_hq}")
+                hints.append("Restore dict/system_prompt_hq.yaml from the repository.")
+        if bool((engine_cfg.get("render") or {}).get("semantic_linebreak", False)):
+            default_lb = root / "dict" / "system_prompt_line_break.yaml"
+            if not default_lb.is_file():
+                errors.append(f"Missing default line-break prompt file: {default_lb}")
+                hints.append("Restore dict/system_prompt_line_break.yaml or disable render.semantic_linebreak.")
+
     tr_cfg = engine_cfg.get("translator") or {}
     if tr_cfg.get("convert_to_traditional") and tr_cfg.get("convert_to_simplified"):
         errors.append("translator.convert_to_traditional and convert_to_simplified cannot both be true")

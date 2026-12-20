@@ -3170,6 +3170,8 @@ def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
     fake_repo = tmp_path / "fake_repo"
     (fake_repo / "manga_translator").mkdir(parents=True)
     (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "dict").mkdir(parents=True)
+    (fake_repo / "dict" / "system_prompt_hq.yaml").write_text("system_prompt: test\n", encoding="utf-8")
     (fake_repo / "agent-harness").mkdir(parents=True)
     (fake_repo / "config" / "config-example.json").write_text(
         json.dumps({"agent_cli": {"via": "agent", "self_translate": True}}), encoding="utf-8"
@@ -3308,6 +3310,8 @@ def test_doctor_active_config_deps_checks(tmp_path: Path, monkeypatch) -> None:
 
     fake_repo = tmp_path / "repo"
     (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "dict").mkdir(parents=True)
+    (fake_repo / "dict" / "system_prompt_hq.yaml").write_text("system_prompt: test\n", encoding="utf-8")
     cfg_path = fake_repo / "config" / "config.json"
 
     # Missing prompt file + mutually exclusive trad/simp flags must report error
@@ -3514,6 +3518,45 @@ def test_config_ui_aux_files_glossaries_and_fonts(tmp_path: Path) -> None:
     assert any(s["id"] == "glossaries" for s in schema["sections"])
     assert delete_ui_glossary("demo.yaml", repo_root=fake_repo) is True
     assert load_ui_glossaries(repo_root=fake_repo) == []
+
+
+def test_parse_pages_spec_rejects_negative_and_malformed_ranges() -> None:
+    from cli_anything.manga_translator.core.project import parse_pages_spec
+
+    with pytest.raises(ValueError):
+        parse_pages_spec("-1", 5)
+    with pytest.raises(ValueError):
+        parse_pages_spec("0--2", 5)
+    with pytest.raises(ValueError):
+        parse_pages_spec("abc", 5)
+    assert parse_pages_spec("0,2-3", 5) == [0, 2, 3]
+
+
+def test_config_ui_rejects_non_local_host_header(tmp_path: Path) -> None:
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from cli_anything.manga_translator.core.config_ui import _make_handler
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(fake_repo))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("GET", "/api/config", skip_host=True)
+        conn.putheader("Host", "evil.example:8765")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 
 

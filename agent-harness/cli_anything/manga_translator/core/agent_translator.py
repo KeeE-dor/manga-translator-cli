@@ -217,30 +217,6 @@ def _find_next_untranslated_batch(
     return None, []
 
 
-def _seed_cache_from_project(project: dict[str, Any]) -> dict[str, str]:
-    cache: dict[str, str] = {}
-    for page in project.get("pages") or []:
-        img_path = str(page.get("image_path") or "")
-        json_path = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(img_path)
-        if not json_path.is_file():
-            continue
-        try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or not data:
-                continue
-            entry = next(iter(data.values()))
-            regs = entry.get("regions", []) if isinstance(entry, dict) else (entry if isinstance(entry, list) else [])
-            for reg in regs:
-                if isinstance(reg, dict):
-                    src = str(reg.get("text") or "").strip()
-                    tr = str(reg.get("translation") or "").strip()
-                    if src and tr:
-                        cache.setdefault(src, tr)
-        except Exception:
-            continue
-    return cache
-
-
 def _build_batch_descriptor(
     project: dict[str, Any],
     state: dict[str, Any],

@@ -138,6 +138,10 @@ def _sort_panels_reading_order(
     )
 
 
+_PANEL_CACHE: dict[tuple[str, int, int], list[tuple[int, int, int, int]]] = {}
+_PANEL_CACHE_MAX = 256
+
+
 def detect_manga_panels(image_path: str | Path) -> list[tuple[int, int, int, int]]:
     """Detect manga panel bounding boxes ``(x, y, w, h)`` using white-gutter contours."""
     if not image_path:
@@ -145,6 +149,13 @@ def detect_manga_panels(image_path: str | Path) -> list[tuple[int, int, int, int
     path = Path(image_path)
     if not path.is_file():
         return []
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _PANEL_CACHE:
+        return list(_PANEL_CACHE[cache_key])
     try:
         import cv2  # type: ignore
         import numpy as np  # type: ignore
@@ -190,9 +201,12 @@ def detect_manga_panels(image_path: str | Path) -> list[tuple[int, int, int, int
             if not contained:
                 filtered.append((x1, y1, w1, h1))
 
-        if len(filtered) < 2:
-            return []
-        return filtered
+        result = [] if len(filtered) < 2 else filtered
+        if cache_key is not None:
+            if len(_PANEL_CACHE) >= _PANEL_CACHE_MAX:
+                _PANEL_CACHE.clear()
+            _PANEL_CACHE[cache_key] = list(result)
+        return result
     except Exception:
         return []
 
@@ -682,6 +696,7 @@ def export_manifest(
     dedup: bool = True,
     skip_punct: bool = True,
     with_meta: bool = False,
+    include_line_counts: bool = False,
 ) -> dict[str, Any]:
     """Export minimal, mask-free translation entries as Compact TSV + dedup metadata.
 
@@ -776,7 +791,12 @@ def export_manifest(
             page_entries.setdefault(page_idx, []).append((region_id, src_text.strip()))
             page_line_counts.setdefault(page_idx, {})[region_id] = lc
 
-    tsv = format_compact_tsv(dedup_texts, page_entries)
+    tsv = format_compact_tsv(
+        dedup_texts,
+        page_entries,
+        dedup_line_counts=dedup_line_counts if include_line_counts else None,
+        page_line_counts=page_line_counts if include_line_counts else None,
+    )
     project["dedup_state"] = {
         "dedup_map": dedup_map,
         "dedup_texts": dedup_texts,

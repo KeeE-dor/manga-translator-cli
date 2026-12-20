@@ -189,6 +189,9 @@ memory_profiles/
 !dict/
 dict/*
 !dict/system_prompt_hq_format.yaml
+!dict/system_prompt_hq.yaml
+!dict/system_prompt_line_break.yaml
+!dict/glossary_extraction_prompt.yaml
 fonts/
 
 # Ignore local wheels
@@ -206,6 +209,7 @@ manga_translator_work/
 
 # Local CLI / GemLatch / enhancement caches and private artifacts
 .mcp-trash/
+.workbuddy/
 config/cli_config.json
 *.bak_*
 *.zip

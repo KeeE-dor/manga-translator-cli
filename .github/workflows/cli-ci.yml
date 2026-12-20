@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - "agent-harness/**"
+      - "manga_translator/**"
+      - "pyproject.toml"
+      - "skills/**"
       - "config/config-example.json"
       - "install.ps1"
       - ".github/workflows/cli-ci.yml"
@@ -12,6 +15,9 @@ on:
     branches: [main]
     paths:
       - "agent-harness/**"
+      - "manga_translator/**"
+      - "pyproject.toml"
+      - "skills/**"
       - "config/config-example.json"
       - "install.ps1"
       - ".github/workflows/cli-ci.yml"

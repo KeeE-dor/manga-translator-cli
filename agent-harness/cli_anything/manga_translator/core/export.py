@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -48,8 +49,6 @@ from cli_anything.manga_translator.core.manifest import (
     order_regions_for_reading,
     parse_patch_text,
 )
-
-MIN_CACHE_TEXT_LEN = 12
 from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
 from cli_anything.manga_translator.utils.manga_backend import (
     PersistentBackendWorker,
@@ -393,6 +392,7 @@ def run_concurrent_pipeline(
         effective_chinese = False
     effective_format = preset_cfg["output_format"]
 
+    refresh_project_pages(project)
     pages = project.get("pages") or []
     selected_indices = parse_pages_spec(pages_spec, len(pages))
     total_pages = len(selected_indices)
@@ -670,11 +670,16 @@ def run_concurrent_pipeline(
                     break
                 pulled: list[int] = [first_item]
                 queue_exhausted = False
+                idle_since = time.monotonic()
+                idle_flush_sec = 1.5
                 while len(pulled) < pages_per_batch and not stop_event.is_set():
                     try:
                         nxt = translate_queue.get(timeout=0.05)
                     except queue.Empty:
+                        if time.monotonic() - idle_since >= idle_flush_sec:
+                            break
                         continue
+                    idle_since = time.monotonic()
                     if nxt is None:
                         queue_exhausted = True
                         break
@@ -691,7 +696,6 @@ def run_concurrent_pipeline(
                         has_json, regions = _page_has_json_and_regions(page)
                         if not has_json:
                             failed_pages.append({"page": pidx, "reason": "missing_translations_json"})
-                            render_queue.put(pidx)
                             continue
                         if not regions:
                             skip_inpaint_pages.add(pidx)

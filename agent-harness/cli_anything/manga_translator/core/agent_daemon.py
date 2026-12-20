@@ -732,10 +732,12 @@ def start_daemon(
         "--init",
         str(init_path),
     ]
+    stderr_log_path = work_dir / "agent_daemon_startup_stderr.log"
+    stderr_handle = open(stderr_log_path, "wb")
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stderr": stderr_handle,
     }
     if effective_root is not None and effective_root.exists():
         popen_kwargs["cwd"] = str(effective_root)
@@ -761,7 +763,16 @@ def start_daemon(
     else:
         popen_kwargs["start_new_session"] = True
 
-    subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
+    except Exception:
+        _remove_file_quiet(init_path)
+        raise
+    finally:
+        try:
+            stderr_handle.close()
+        except Exception:
+            pass
 
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
@@ -770,7 +781,18 @@ def start_daemon(
             return client
         time.sleep(0.1)
 
-    raise TimeoutError(f"Timed out waiting for Agent GPU daemon to start at {state_path}")
+    _remove_file_quiet(init_path)
+    stderr_excerpt = ""
+    try:
+        raw_err = stderr_log_path.read_text(encoding="utf-8", errors="replace").strip()
+        if raw_err:
+            stderr_excerpt = f" | stderr: {raw_err[-400:]}"
+    except Exception:
+        pass
+    raise TimeoutError(
+        f"Timed out waiting for Agent GPU daemon to start at {state_path} "
+        f"(startup log: {stderr_log_path}){stderr_excerpt}"
+    )
 
 
 def _run_server_cli(state_path: Path, init_path: Path, *, worker_cls: Any = PersistentBackendWorker) -> None:
