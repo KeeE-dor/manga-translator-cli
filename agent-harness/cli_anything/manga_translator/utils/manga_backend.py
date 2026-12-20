@@ -127,6 +127,62 @@ def _decode_mask_from_json(json_path: Path):
     return None
 
 
+def _raw_mask_sidecar_path(img_path: str) -> Path:
+    p = Path(img_path).resolve()
+    return p.parent / "manga_translator_work" / "masks" / f"{p.stem}_mask_raw.png"
+
+
+def _save_raw_mask_sidecar(img_path: str, mask_raw) -> None:
+    if mask_raw is None:
+        return
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.asarray(mask_raw, dtype=np.uint8)
+        if arr.ndim == 3:
+            arr = arr[:, :, 0]
+        out_path = _raw_mask_sidecar_path(img_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".png", arr)
+        if ok:
+            out_path.write_bytes(buf.tobytes())
+    except Exception:
+        pass
+
+
+def _load_or_build_raw_mask(img_path: str, img_rgb, loaded_regions, loaded_mask):
+    import cv2
+    import numpy as np
+
+    sidecar = _raw_mask_sidecar_path(img_path)
+    if sidecar.is_file():
+        try:
+            arr = np.frombuffer(sidecar.read_bytes(), dtype=np.uint8)
+            raw = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+            if raw is not None and raw.size > 0:
+                return raw
+        except Exception:
+            pass
+    # Fallback for older projects without _mask_raw.png: draw tight region polygons
+    # instead of passing the 20px-dilated refined mask as mask_raw.
+    try:
+        h, w = img_rgb.shape[:2]
+        poly_mask = np.zeros((h, w), dtype=np.uint8)
+        polygons = []
+        for reg in (loaded_regions or []):
+            lines = getattr(reg, "lines", None)
+            if lines is not None:
+                for poly in lines:
+                    polygons.append(np.asarray(poly, dtype=np.int32).reshape((-1, 1, 2)))
+        if polygons:
+            cv2.fillPoly(poly_mask, polygons, 255)
+            return poly_mask
+    except Exception:
+        pass
+    return loaded_mask
+
+
 def _emit_json(payload: dict) -> None:
     line = json.dumps(payload, ensure_ascii=False)
     _REAL_STDOUT.write(f"{_JSON_PREFIX}{line}\n")
@@ -296,7 +352,7 @@ def main() -> None:
                     }
                     continue
                 try:
-                    loaded_regions, loaded_mask, _mr, _sfs, _str, _fails = (
+                    loaded_regions, loaded_mask, mask_is_refined, _sfs, _str, _fails = (
                         translator._load_text_and_regions_from_file(img_path, config)
                     )
                     if loaded_mask is None:
@@ -310,10 +366,18 @@ def main() -> None:
                     ctx = Context()
                     ctx.image_name = img_path
                     ctx.img_rgb = img_rgb
-                    ctx.mask = loaded_mask
-                    ctx.mask_raw = loaded_mask
                     ctx.text_regions = loaded_regions or []
                     ctx.bubble_mask = None
+                    if mask_is_refined:
+                        ctx.mask = loaded_mask
+                        ctx.mask_raw = _load_or_build_raw_mask(img_path, img_rgb, ctx.text_regions, loaded_mask)
+                    else:
+                        ctx.mask_raw = loaded_mask
+                        if bool(getattr(config.ocr, "limit_mask_dilation_to_bubble_mask", False)) or bool(
+                            getattr(config.ocr, "use_model_bubble_repair_intersection", False)
+                        ):
+                            translator._prime_bubble_detection_cache(config, ctx)
+                        ctx.mask = loop.run_until_complete(translator._run_mask_refinement(config, ctx))
                     inpainted_img = loop.run_until_complete(translator._run_inpainting(config, ctx))
                     saved_path = translator._save_inpainted_image(img_path, inpainted_img)
                     if saved_path:
@@ -362,6 +426,8 @@ def main() -> None:
                         ctx_skipped = False
                         err_msg = None
                         if ctx is not None:
+                            if stage == "extract" and getattr(ctx, "mask_raw", None) is not None:
+                                _save_raw_mask_sidecar(img_path, getattr(ctx, "mask_raw", None))
                             out_path = getattr(ctx, "output_path", None)
                             ctx_skipped = bool(getattr(ctx, "skipped", False))
                             err_val = getattr(ctx, "translation_error", None) or getattr(ctx, "error", None)
@@ -748,6 +814,60 @@ def _has_original_txt(image_path: str) -> list[str]:
     return [str(hit) for hit in sorted(originals_dir.glob(f"{_glob.escape(p.stem)}_original.*")) if hit.is_file()]
 
 
+def _raw_mask_sidecar_path(img_path: str) -> Path:
+    p = Path(img_path).resolve()
+    return p.parent / "manga_translator_work" / "masks" / f"{p.stem}_mask_raw.png"
+
+
+def _save_raw_mask_sidecar(img_path: str, mask_raw) -> None:
+    if mask_raw is None:
+        return
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.asarray(mask_raw, dtype=np.uint8)
+        if arr.ndim == 3:
+            arr = arr[:, :, 0]
+        out_path = _raw_mask_sidecar_path(img_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".png", arr)
+        if ok:
+            out_path.write_bytes(buf.tobytes())
+    except Exception:
+        pass
+
+
+def _load_or_build_raw_mask(img_path: str, img_rgb, loaded_regions, loaded_mask):
+    import cv2
+    import numpy as np
+
+    sidecar = _raw_mask_sidecar_path(img_path)
+    if sidecar.is_file():
+        try:
+            arr = np.frombuffer(sidecar.read_bytes(), dtype=np.uint8)
+            raw = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+            if raw is not None and raw.size > 0:
+                return raw
+        except Exception:
+            pass
+    try:
+        h, w = img_rgb.shape[:2]
+        poly_mask = np.zeros((h, w), dtype=np.uint8)
+        polygons = []
+        for reg in (loaded_regions or []):
+            lines = getattr(reg, "lines", None)
+            if lines is not None:
+                for poly in lines:
+                    polygons.append(np.asarray(poly, dtype=np.int32).reshape((-1, 1, 2)))
+        if polygons:
+            cv2.fillPoly(poly_mask, polygons, 255)
+            return poly_mask
+    except Exception:
+        pass
+    return loaded_mask
+
+
 async def _run_stage(payload: dict) -> dict:
     repo_root = Path(payload["repo_root"])
     stage = payload["stage"]
@@ -884,7 +1004,7 @@ async def _run_stage(payload: dict) -> dict:
                 }
                 continue
             try:
-                loaded_regions, loaded_mask, _mask_refined, _skip_fs, _skip_tr, _fails = (
+                loaded_regions, loaded_mask, mask_is_refined, _skip_fs, _skip_tr, _fails = (
                     translator._load_text_and_regions_from_file(img_path, config)
                 )
                 if loaded_mask is None:
@@ -898,10 +1018,18 @@ async def _run_stage(payload: dict) -> dict:
                 ctx = Context()
                 ctx.image_name = img_path
                 ctx.img_rgb = img_rgb
-                ctx.mask = loaded_mask
-                ctx.mask_raw = loaded_mask
                 ctx.text_regions = loaded_regions or []
                 ctx.bubble_mask = None
+                if mask_is_refined:
+                    ctx.mask = loaded_mask
+                    ctx.mask_raw = _load_or_build_raw_mask(img_path, img_rgb, ctx.text_regions, loaded_mask)
+                else:
+                    ctx.mask_raw = loaded_mask
+                    if bool(getattr(config.ocr, "limit_mask_dilation_to_bubble_mask", False)) or bool(
+                        getattr(config.ocr, "use_model_bubble_repair_intersection", False)
+                    ):
+                        translator._prime_bubble_detection_cache(config, ctx)
+                    ctx.mask = await translator._run_mask_refinement(config, ctx)
                 inpainted_img = await translator._run_inpainting(config, ctx)
                 saved_path = translator._save_inpainted_image(img_path, inpainted_img)
                 if saved_path:
@@ -951,6 +1079,8 @@ async def _run_stage(payload: dict) -> dict:
                 ctx_skipped = False
                 err_msg = None
                 if ctx is not None:
+                    if stage == "extract" and getattr(ctx, "mask_raw", None) is not None:
+                        _save_raw_mask_sidecar(img_path, getattr(ctx, "mask_raw", None))
                     out_path = getattr(ctx, "output_path", None)
                     ctx_skipped = bool(getattr(ctx, "skipped", False))
                     err_val = getattr(ctx, "translation_error", None) or getattr(ctx, "error", None)
