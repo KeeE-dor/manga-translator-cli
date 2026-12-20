@@ -13,6 +13,25 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_log_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep CLI run logs out of the repository's real result/ directory during tests."""
+    monkeypatch.setenv("MANGA_TRANSLATOR_LOG_DIR", str(tmp_path / "_test_logs"))
+    # Pytest collection of tests under PEP 420 cli_anything/manga_translator/ can register
+    # cli_anything/manga_translator as top-level sys.modules['manga_translator'] and prepend
+    # agent-harness/cli_anything to sys.path, shadowing the real engine package.
+    repo_str = str(Path(__file__).resolve().parents[4])
+    if sys.path[:1] != [repo_str]:
+        if repo_str in sys.path:
+            sys.path.remove(repo_str)
+        sys.path.insert(0, repo_str)
+    existing = sys.modules.get("manga_translator")
+    if existing is not None:
+        mod_file = str(getattr(existing, "__file__", "") or "")
+        if "cli_anything" in mod_file:
+            sys.modules.pop("manga_translator", None)
+
 from cli_anything.manga_translator import manga_translator_cli as cli_mod
 from cli_anything.manga_translator.core import export as export_mod
 from cli_anything.manga_translator.core import gemlatch_translator as gl_mod
@@ -3183,7 +3202,8 @@ def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
     assert "manga-translator-cli doctor" in rendered
     assert "HEALTHY" in rendered
 
-    res_doc = runner.invoke(cli, ["--json", "doctor", "--no-api", "--no-gemlatch"])
+    with patch("cli_anything.manga_translator.core.doctor.find_repo_root", return_value=fake_repo):
+        res_doc = runner.invoke(cli, ["--json", "doctor", "--no-api", "--no-gemlatch"])
     assert res_doc.exit_code == 0, res_doc.output
     doc_json = json.loads(res_doc.output)
     assert "checks" in doc_json and "summary" in doc_json
@@ -3679,6 +3699,91 @@ def test_run_logger_env_var_isolation(tmp_path: Path, monkeypatch: pytest.Monkey
     assert log_path.parent == custom_dir
     assert log_path.name.startswith("cli_test_")
     assert log_path.suffix == ".jsonl"
+
+
+def test_run_logger_usage_tokens_not_redacted_and_secrets_redacted() -> None:
+    from cli_anything.manga_translator.core.run_logger import sanitize_log_data
+
+    payload = {
+        "usage": {
+            "prompt_tokens": 1200,
+            "completion_tokens": 350,
+            "total_tokens": 1550,
+            "cached_tokens": 100,
+            "promptTokenCount": 900,
+            "candidatesTokenCount": 200,
+            "totalTokenCount": 1100,
+        },
+        "max_tokens": 4096,
+        "token": "secret-raw-token",
+        "auth_token": "secret-auth-token",
+        "X-Agent-Token": "secret-header-token",
+        "api_key": "sk-secret-key",
+    }
+    cleaned = sanitize_log_data(payload)
+    assert cleaned["usage"]["prompt_tokens"] == 1200
+    assert cleaned["usage"]["completion_tokens"] == 350
+    assert cleaned["usage"]["total_tokens"] == 1550
+    assert cleaned["usage"]["cached_tokens"] == 100
+    assert cleaned["usage"]["promptTokenCount"] == 900
+    assert cleaned["usage"]["candidatesTokenCount"] == 200
+    assert cleaned["usage"]["totalTokenCount"] == 1100
+    assert cleaned["max_tokens"] == 4096
+    assert cleaned["token"] == "***REDACTED***"
+    assert cleaned["auth_token"] == "***REDACTED***"
+    assert cleaned["X-Agent-Token"] == "***REDACTED***"
+    assert cleaned["api_key"] == "***REDACTED***"
+
+
+def test_run_logger_settings_cache_and_clean_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from cli_anything.manga_translator.core.cli_config import save_cli_config
+    from cli_anything.manga_translator.core.run_logger import (
+        clean_run_logs,
+        clear_log_settings_cache,
+        get_log_settings,
+        list_run_logs,
+    )
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    save_cli_config({"log_detail": "detailed", "log_readable": False}, repo_root=fake_repo)
+    clear_log_settings_cache()
+
+    read_calls = 0
+    import cli_anything.manga_translator.core.run_logger as rl_mod
+
+    orig_load = rl_mod.load_cli_config
+
+    def _counting_load(root=None):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_load(root)
+
+    monkeypatch.setattr(rl_mod, "load_cli_config", _counting_load)
+    assert get_log_settings(fake_repo) == ("detailed", False)
+    assert get_log_settings(fake_repo) == ("detailed", False)
+    assert read_calls == 1
+
+    save_cli_config({"log_detail": "standard", "log_readable": True}, repo_root=fake_repo)
+    assert get_log_settings(fake_repo) == ("standard", True)
+    assert read_calls == 2
+
+    log_dir = tmp_path / "logs_clean_test"
+    log_dir.mkdir(parents=True)
+    monkeypatch.setenv("MANGA_TRANSLATOR_LOG_DIR", str(log_dir))
+    for i in range(5):
+        f = log_dir / f"cli_pipeline_20261220_10000{i}.jsonl"
+        f.write_text('{"event":"test"}\n', encoding="utf-8")
+        os.utime(f, (1700000000 + i * 10, 1700000000 + i * 10))
+    assert len(list_run_logs()) == 5
+    res = clean_run_logs(keep_latest=2)
+    assert res["ok"] is True
+    assert res["deleted_count"] == 3
+    assert res["kept_count"] == 2
+    assert len(list_run_logs()) == 2
+
 
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union, get_args, get_origin
@@ -12,7 +13,31 @@ from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 from cli_anything.manga_translator.utils.manga_backend import deep_merge_dict, find_repo_root
-from manga_translator.config import Config, VALID_LAYOUT_MODES
+
+
+def _import_engine_config() -> tuple[Any, Any]:
+    """Lazily import ``manga_translator.config`` so lightweight CLI commands never pull heavy deps."""
+    repo_root = find_repo_root()
+    repo_str = str(repo_root)
+    if sys.path[:1] != [repo_str]:
+        if repo_str in sys.path:
+            sys.path.remove(repo_str)
+        sys.path.insert(0, repo_str)
+    existing = sys.modules.get("manga_translator")
+    if existing is not None:
+        mod_file = str(getattr(existing, "__file__", "") or "")
+        expected_pkg = str((repo_root / "manga_translator").resolve())
+        if mod_file and not str(Path(mod_file).resolve()).startswith(expected_pkg):
+            sys.modules.pop("manga_translator", None)
+    try:
+        from manga_translator.config import Config, VALID_LAYOUT_MODES
+
+        return Config, VALID_LAYOUT_MODES
+    except ImportError as exc:
+        raise RuntimeError(
+            "Engine configuration schema requires manga_translator dependencies "
+            f"(missing: {exc.name or exc})."
+        ) from exc
 
 SECTIONS: tuple[str, ...] = (
     "detector",
@@ -63,7 +88,8 @@ def _type_label(tp: Any) -> str:
 
 def _choices_for_field(section: Optional[str], name: str, tp: Any) -> Optional[list[str]]:
     if section == "render" and name == "layout_mode":
-        return sorted(VALID_LAYOUT_MODES)
+        _cfg_cls, valid_layout_modes = _import_engine_config()
+        return sorted(valid_layout_modes)
     inner, _ = _unwrap_optional(tp)
     if isinstance(inner, type) and issubclass(inner, Enum):
         seen: list[str] = []
@@ -133,8 +159,9 @@ def _coerce_scalar(raw: str, tp: Any) -> Any:
 
 
 def _field_type_map() -> dict[str, tuple[str, Any, FieldInfo]]:
+    config_cls, _ = _import_engine_config()
     mapping: dict[str, tuple[str, Any, FieldInfo]] = {}
-    for name, finfo in Config.model_fields.items():
+    for name, finfo in config_cls.model_fields.items():
         if name in ROOT_SCALAR_FIELDS:
             mapping[name] = ("root", finfo.annotation, finfo)
         elif name in SECTIONS:
@@ -217,21 +244,22 @@ def validate_engine_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
         if k not in allowed_top:
             raise ValueError(f"Unknown config section or root parameter: {k!r}")
 
+    config_cls, _ = _import_engine_config()
     for sec in SECTIONS:
         if sec in overrides:
             sec_val = overrides[sec]
             if not isinstance(sec_val, dict):
                 raise ValueError(f"Config section {sec!r} must be a dict, got {type(sec_val).__name__}")
-            sub_cls = _unwrap_optional(Config.model_fields[sec].annotation)[0]
+            sub_cls = _unwrap_optional(config_cls.model_fields[sec].annotation)[0]
             allowed_fields = set(sub_cls.model_fields.keys())
             unknown = sorted(set(sec_val.keys()) - allowed_fields)
             if unknown:
                 raise ValueError(f"Unknown parameter(s) in section {sec!r}: {', '.join(unknown)}")
 
-    base = Config().model_dump(mode="python")
+    base = config_cls().model_dump(mode="python")
     merged = deep_merge_dict(base, overrides)
     try:
-        validated = Config.model_validate(merged)
+        validated = config_cls.model_validate(merged)
     except Exception as exc:
         raise ValueError(f"Invalid engine config overrides: {exc}") from exc
 
@@ -270,7 +298,8 @@ def load_engine_config(repo_root: Optional[Path] = None) -> dict[str, Any]:
                     return _strip_agent_cli(data)
             except Exception:
                 pass
-    return Config().model_dump(mode="json")
+    config_cls, _ = _import_engine_config()
+    return config_cls().model_dump(mode="json")
 
 
 def save_engine_config(data: dict[str, Any], repo_root: Optional[Path] = None) -> Path:
@@ -284,11 +313,12 @@ def save_engine_config(data: dict[str, Any], repo_root: Optional[Path] = None) -
                 existing_agent_cli = existing_raw["agent_cli"]
         except Exception:
             pass
+    config_cls, _ = _import_engine_config()
     cleaned_data = _strip_agent_cli(data or {})
-    base = Config().model_dump(mode="python")
+    base = config_cls().model_dump(mode="python")
     merged = deep_merge_dict(base, cleaned_data)
     try:
-        validated = Config.model_validate(merged)
+        validated = config_cls.model_validate(merged)
     except Exception as exc:
         raise ValueError(f"Invalid engine config: {exc}") from exc
     out_payload = validated.model_dump(mode="json")
@@ -325,8 +355,9 @@ def reset_engine_config(repo_root: Optional[Path] = None) -> Path:
                 existing_agent_cli = existing_raw["agent_cli"]
         except Exception:
             pass
+    config_cls, _ = _import_engine_config()
     example_agent_cli: Optional[Any] = None
-    engine_data: dict[str, Any] = Config().model_dump(mode="json")
+    engine_data: dict[str, Any] = config_cls().model_dump(mode="json")
     if example_path.is_file():
         loaded = json.loads(example_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
@@ -349,14 +380,15 @@ def list_engine_params(
     repo_root: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
     """Return metadata for all Config parameters (optionally filtered by section)."""
-    defaults = Config().model_dump(mode="json")
+    config_cls, _ = _import_engine_config()
+    defaults = config_cls().model_dump(mode="json")
     current = load_engine_config(repo_root)
     rows: list[dict[str, Any]] = []
 
     target_sections = [section] if section and section != "root" else list(SECTIONS)
     if section is None or section == "root":
         for name in ROOT_SCALAR_FIELDS:
-            finfo = Config.model_fields[name]
+            finfo = config_cls.model_fields[name]
             rows.append(
                 {
                     "name": name,
@@ -370,9 +402,9 @@ def list_engine_params(
             )
 
     for sec in target_sections:
-        if sec not in Config.model_fields:
+        if sec not in config_cls.model_fields:
             continue
-        sub_cls = _unwrap_optional(Config.model_fields[sec].annotation)[0]
+        sub_cls = _unwrap_optional(config_cls.model_fields[sec].annotation)[0]
         if not (isinstance(sub_cls, type) and issubclass(sub_cls, BaseModel)):
             continue
         sec_defaults = defaults.get(sec) or {}

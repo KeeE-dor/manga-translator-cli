@@ -2008,7 +2008,15 @@ def run_pipeline(
         summary["ok"] = False
         return summary
 
-    manifest = export_manifest(project, pages_spec=pages_spec, untranslated_only=True, dedup=True, skip_punct=True)
+    serial_include_lb = bool(semantic_linebreak)
+    manifest = export_manifest(
+        project,
+        pages_spec=pages_spec,
+        untranslated_only=True,
+        dedup=True,
+        skip_punct=True,
+        include_line_counts=serial_include_lb,
+    )
     summary["stages"]["export_manifest"] = {
         "total_candidates": manifest["total_candidates"],
         "dedup_count": manifest["dedup_count"],

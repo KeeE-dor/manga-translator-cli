@@ -139,6 +139,12 @@ def save_cli_config(config_data: dict[str, Any], repo_root: Optional[Path] = Non
         encoding="utf-8",
     )
     tmp_path.replace(user_path)
+    try:
+        from cli_anything.manga_translator.core.run_logger import clear_log_settings_cache
+
+        clear_log_settings_cache()
+    except Exception:
+        pass
     return user_path
 
 

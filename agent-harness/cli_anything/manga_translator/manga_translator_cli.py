@@ -705,6 +705,12 @@ def text() -> None:
 @click.option("--no-dedup", is_flag=True, help="Disable cross-page #D deduplication.")
 @click.option("--no-skip-punct", is_flag=True, help="Include punctuation-only bubbles.")
 @click.option("--with-meta", is_flag=True, help="Include lightweight layout metadata in JSON output.")
+@click.option(
+    "--line-counts/--no-line-counts",
+    "include_line_counts",
+    default=None,
+    help="Include L<n> line-count hint column (default: follows render.enable_semantic_linebreak).",
+)
 @click.option("-o", "--output", "output_file", type=click.Path(dir_okay=False), default=None, help="Optional TSV/JSON output path.")
 @_PASS_STATE
 @_handle_errors
@@ -715,11 +721,19 @@ def text_export(
     no_dedup: bool,
     no_skip_punct: bool,
     with_meta: bool,
+    include_line_counts: Optional[bool],
     output_file: Optional[str],
 ) -> None:
     """Export stripped, deduplicated Compact TSV entries for translation."""
     proj = _require_project(state)
     state.session.snapshot("text_export")
+    if include_line_counts is None:
+        from cli_anything.manga_translator.core.gemlatch_translator import _load_semantic_linebreak_config
+
+        lb_enabled, _ = _load_semantic_linebreak_config()
+        effective_line_counts = bool(lb_enabled)
+    else:
+        effective_line_counts = bool(include_line_counts)
     manifest = export_manifest(
         proj,
         pages_spec=pages_spec,
@@ -727,6 +741,7 @@ def text_export(
         dedup=not no_dedup,
         skip_punct=not no_skip_punct,
         with_meta=with_meta,
+        include_line_counts=effective_line_counts,
     )
     out_path_str: Optional[str] = None
     if output_file:
@@ -1894,6 +1909,68 @@ def repl(state: _CliState) -> None:
     finally:
         state.repl_mode = False
         skin.print_goodbye()
+
+
+@cli.group("logs")
+def logs_group() -> None:
+    """Inspect and clean CLI run logs in result/."""
+
+
+@logs_group.command("list")
+@click.option("--limit", default=30, show_default=True, type=int, help="Maximum number of log files to display.")
+@_PASS_STATE
+@_handle_errors
+def logs_list(state: _CliState, limit: int) -> None:
+    """List recent CLI log files and total disk usage."""
+    from cli_anything.manga_translator.core.run_logger import list_run_logs, resolve_log_dir
+
+    entries = list_run_logs()
+    total_bytes = sum(int(item["size_bytes"]) for item in entries)
+    shown = entries[: max(1, int(limit))]
+    payload = {
+        "ok": True,
+        "log_dir": str(resolve_log_dir()),
+        "total_files": len(entries),
+        "total_bytes": total_bytes,
+        "files": shown,
+    }
+    if state.json_mode:
+        _emit(state, payload)
+        return
+    click.echo(f"Log directory: {payload['log_dir']} ({len(entries)} files, {total_bytes / 1024 / 1024:.2f} MB)")
+    for item in shown:
+        click.echo(f"  {item['modified']}  {item['size_bytes']:>9} B  {item['name']}")
+
+
+@logs_group.command("clean")
+@click.option("--keep-latest", default=20, show_default=True, type=int, help="Keep the N newest CLI log files.")
+@click.option("--max-age-days", default=None, type=int, help="Also delete logs older than N days.")
+@click.option("--all", "remove_all", is_flag=True, help="Delete all CLI log files.")
+@_PASS_STATE
+@_handle_errors
+def logs_clean(
+    state: _CliState,
+    keep_latest: int,
+    max_age_days: Optional[int],
+    remove_all: bool,
+) -> None:
+    """Clean old CLI run logs (.jsonl and .log) from result/."""
+    from cli_anything.manga_translator.core.run_logger import clean_run_logs
+
+    res = clean_run_logs(
+        keep_latest=keep_latest,
+        max_age_days=max_age_days,
+        remove_all=remove_all,
+        dry_run=state.dry_run,
+    )
+    if state.json_mode:
+        _emit(state, res)
+        return
+    action = "Would delete" if res["dry_run"] else "Deleted"
+    click.echo(
+        f"{action} {res['deleted_count']} log files ({res['freed_bytes'] / 1024 / 1024:.2f} MB), "
+        f"kept {res['kept_count']} in {res['log_dir']}."
+    )
 
 
 def main() -> None:

@@ -18,15 +18,41 @@ from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 LOG_DETAIL_LEVELS = ("standard", "detailed", "full")
 
 _LOG_LOCK = threading.Lock()
+_LOG_SETTINGS_CACHE: dict[str, tuple[str, bool]] = {}
 
 _SENSITIVE_KEY_SUBSTRINGS = (
     "api_key",
-    "token",
     "secret",
     "password",
     "authorization",
     "cookie",
     "credential",
+)
+
+# Non-secret token usage / limit counters that must NOT be redacted.
+_NON_SENSITIVE_TOKEN_EXACT = frozenset(
+    {
+        "tokens",
+        "token_count",
+        "tokencount",
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "input_tokens",
+        "output_tokens",
+        "audio_tokens",
+        "prompttokencount",
+        "candidatestokencount",
+        "totaltokencount",
+        "thoughtstokencount",
+        "cachedcontenttokencount",
+        "tooluseprompttokencount",
+    }
 )
 
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"']+")
@@ -214,8 +240,16 @@ def _sanitize_str(text: str) -> str:
 
 
 def _is_sensitive_key(key: Any) -> bool:
-    lowered = str(key).lower()
-    return any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS)
+    lowered = str(key).strip().lower()
+    if any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS):
+        return True
+    if "token" in lowered:
+        if lowered in _NON_SENSITIVE_TOKEN_EXACT:
+            return False
+        if lowered.endswith("_tokens") or lowered.endswith("tokencount") or lowered.endswith("_token_count"):
+            return False
+        return True
+    return False
 
 
 def sanitize_log_data(obj: Any) -> Any:
@@ -282,8 +316,20 @@ def build_config_snapshot(
     return sanitize_log_data(snapshot)
 
 
-def get_log_settings(repo_root: Optional[Path] = None) -> tuple[str, bool]:
-    """Read ``(log_detail, log_readable)`` from CLI config with safe defaults ``('full', True)``."""
+def clear_log_settings_cache() -> None:
+    """Clear the in-process cache for ``get_log_settings``."""
+    with _LOG_LOCK:
+        _LOG_SETTINGS_CACHE.clear()
+
+
+def get_log_settings(repo_root: Optional[Path] = None, *, refresh: bool = False) -> tuple[str, bool]:
+    """Read ``(log_detail, log_readable)`` from CLI config with in-process caching."""
+    cache_key = str(Path(repo_root).resolve()) if repo_root is not None else "__default__"
+    if not refresh:
+        with _LOG_LOCK:
+            cached = _LOG_SETTINGS_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
     try:
         cfg = load_cli_config(repo_root)
         detail = str(cfg.get("log_detail") or "full").strip().lower()
@@ -294,9 +340,91 @@ def get_log_settings(repo_root: Optional[Path] = None) -> tuple[str, bool]:
             readable = raw_readable.strip().lower() not in {"false", "0", "no", "off"}
         else:
             readable = bool(raw_readable)
-        return detail, readable
+        result = (detail, readable)
     except Exception:
-        return "full", True
+        result = ("full", True)
+    with _LOG_LOCK:
+        _LOG_SETTINGS_CACHE[cache_key] = result
+    return result
+
+
+def list_run_logs(repo_root: Optional[Path] = None) -> list[dict[str, Any]]:
+    """List CLI run log files (`.jsonl` and `.log`) in the resolved log directory, newest first."""
+    log_dir = resolve_log_dir(repo_root)
+    entries: list[dict[str, Any]] = []
+    if not log_dir.is_dir():
+        return entries
+    for p in log_dir.iterdir():
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in {".jsonl", ".log"}:
+            continue
+        if not p.name.startswith("cli_"):
+            continue
+        try:
+            st = p.stat()
+            entries.append(
+                {
+                    "name": p.name,
+                    "path": str(p),
+                    "size_bytes": int(st.st_size),
+                    "mtime": float(st.st_mtime),
+                    "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                }
+            )
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item["mtime"], reverse=True)
+    return entries
+
+
+def clean_run_logs(
+    repo_root: Optional[Path] = None,
+    *,
+    keep_latest: int = 20,
+    max_age_days: Optional[int] = None,
+    remove_all: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete old CLI log files from the resolved log directory."""
+    log_dir = resolve_log_dir(repo_root)
+    entries = list_run_logs(repo_root)
+    now = time.time()
+    cutoff = (now - float(max_age_days) * 86400.0) if max_age_days is not None else None
+    keep_n = 0 if remove_all else max(0, int(keep_latest))
+
+    deleted: list[str] = []
+    freed_bytes = 0
+    kept = 0
+    for idx, item in enumerate(entries):
+        should_delete = False
+        if remove_all:
+            should_delete = True
+        else:
+            if idx >= keep_n:
+                should_delete = True
+            if cutoff is not None and item["mtime"] < cutoff:
+                should_delete = True
+        if should_delete:
+            if not dry_run:
+                try:
+                    Path(item["path"]).unlink(missing_ok=True)
+                except OSError:
+                    continue
+            deleted.append(item["name"])
+            freed_bytes += int(item["size_bytes"])
+        else:
+            kept += 1
+
+    return {
+        "ok": True,
+        "log_dir": str(log_dir),
+        "dry_run": bool(dry_run),
+        "deleted_count": len(deleted),
+        "kept_count": kept,
+        "freed_bytes": freed_bytes,
+        "deleted_files": deleted,
+    }
 
 
 def build_translation_pairs(
