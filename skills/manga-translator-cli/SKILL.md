@@ -52,7 +52,7 @@ manga-translator-cli --json pipeline run "<dir>" --via cdp --cdp-site gemini --i
 manga-translator-cli --json pipeline run "<dir>" --via cdp --cdp-url http://127.0.0.1:9333 --cdp-site auto --inpaint --preset chinese_png
 ```
 
-Custom site selector overrides can be placed in `config/cdp_selectors.json` (see `config/cdp_selectors.example.json`).
+Custom site selector overrides can be placed in `config/cdp_selectors.json` (see `config/cdp_selectors.example.json`). Use `MANGA_TRANSLATOR_CDP_COOLDOWN` to control inter-request differential cooldown seconds (default `3-8`; set `0` to disable, or a custom range such as `"5-10"`).
 
 ## Direct API Mode (`--via api`)
 

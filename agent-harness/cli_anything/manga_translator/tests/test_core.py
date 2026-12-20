@@ -4716,6 +4716,188 @@ def test_cdp_anti_detection_hardening(monkeypatch) -> None:
     assert 0.025 <= sleep_calls[0] <= 0.045
 
 
+def test_cdp_anti_detection_recheck_fixes(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+
+    from cli_anything.manga_translator.core import export as export_mod
+    from cli_anything.manga_translator.core import web_cdp_translator as cdp_mod
+
+    # 1. Valid send rect + no submit effect after click: mousePressed has buttons=1, mouseReleased buttons=0, Enter fallback sent
+    class _FakeWsNoSubmitEffect:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.submit_probes = 0
+
+        async def __aenter__(self) -> "_FakeWsNoSubmitEffect":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self._last_id = msg["id"]
+            self._last_method = msg["method"]
+            self._last_params = msg.get("params") or {}
+            self.calls.append((self._last_method, self._last_params))
+
+        async def recv(self) -> str:
+            if self._last_method == "Runtime.evaluate":
+                expr = str(self._last_params.get("expression") or "")
+                if "submitInputSels" in expr:
+                    self.submit_probes += 1
+                    val: Any = False
+                elif "stopSels" in expr:
+                    val = {"generating": False, "count": 1, "text": "ok reply", "url": "https://gemini.google.com/app/test"}
+                elif "lastText" in expr:
+                    val = {"count": 0, "lastText": ""}
+                elif "getBoundingClientRect" in expr:
+                    val = {"x": 300.0, "y": 700.0, "width": 32.0, "height": 32.0}
+                elif "focus" in expr:
+                    val = True
+                elif "v.length" in expr:
+                    val = 100
+                elif "window.location.href" in expr:
+                    val = "https://gemini.google.com/app/test"
+                else:
+                    val = "ok"
+                return json.dumps({"id": self._last_id, "result": {"result": {"value": val}}})
+            return json.dumps({"id": self._last_id, "result": {}})
+
+    fake_ws_mod = types.ModuleType("websockets")
+    ws_nosub = _FakeWsNoSubmitEffect()
+    fake_ws_mod.connect = lambda *a, **kw: ws_nosub
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+
+    sleep_durations: list[float] = []
+
+    async def _track_sleep(sec: float) -> None:
+        sleep_durations.append(float(sec))
+
+    with patch.object(cdp_mod.asyncio, "sleep", side_effect=_track_sleep):
+        res_fallback = asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "hello manga",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=10,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert res_fallback["summary"] == "ok reply"
+    assert ws_nosub.submit_probes == 2
+    mouse_events = [p for m, p in ws_nosub.calls if m == "Input.dispatchMouseEvent"]
+    assert [p["type"] for p in mouse_events] == ["mouseMoved", "mousePressed", "mouseReleased"]
+    assert mouse_events[1]["buttons"] == 1
+    assert mouse_events[2]["buttons"] == 0
+    key_events = [(p.get("type"), p.get("key")) for m, p in ws_nosub.calls if m == "Input.dispatchKeyEvent"]
+    assert key_events == [("keyDown", "Enter"), ("keyUp", "Enter")]
+
+    # 2. Cooldown applies when continue_chat=False and _LAST_CDP_FINISH_TS > 0; tab open failure still updates timestamp
+    monkeypatch.delenv("MANGA_TRANSLATOR_CDP_COOLDOWN", raising=False)
+    sleep_calls: list[float] = []
+    fake_clock = [200.0]
+    monkeypatch.setattr(cdp_mod, "_LAST_CDP_FINISH_TS", 199.98)
+
+    async def _fake_interaction(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"summary": "done", "chat_url": "https://gemini.google.com/app/c2"}
+
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=lambda: fake_clock[0]),
+        patch.object(cdp_mod, "_select_or_open_tab", return_value=("gemini", {"id": "t1", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/p"}, False)),
+        patch.object(cdp_mod, "_run_cdp_interaction", side_effect=_fake_interaction),
+        patch.object(cdp_mod.time, "sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+    ):
+        cdp_mod.invoke_web_cdp("retry batch", cdp_port=9333, cdp_site="gemini", continue_chat=False, cooldown_range=(0.05, 0.06))
+    assert len(sleep_calls) == 1
+    assert 0.025 <= sleep_calls[0] <= 0.045
+
+    fake_clock[0] = 250.0
+    monkeypatch.setattr(cdp_mod, "_LAST_CDP_FINISH_TS", 100.0)
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=lambda: fake_clock[0]),
+        patch.object(
+            cdp_mod,
+            "_select_or_open_tab",
+            side_effect=cdp_mod.WebCdpError("open failed", exit_code=12, error="cdp_tab_open_failed"),
+        ),
+        patch.object(cdp_mod.time, "sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+        pytest.raises(cdp_mod.WebCdpError),
+    ):
+        cdp_mod.invoke_web_cdp("tab fail", cdp_port=9333, cdp_site="gemini", continue_chat=False, cooldown_range=(0.0, 0.0))
+    assert cdp_mod._LAST_CDP_FINISH_TS == 250.0
+
+    # 3. _detect_rate_limit_or_captcha ignores TSV / #P0 / # PAGE lines
+    assert cdp_mod._detect_rate_limit_or_captcha("0\tToo many requests!", "https://gemini.google.com/app") is None
+    assert cdp_mod._detect_rate_limit_or_captcha("#P0\nToo many requests!", "https://gemini.google.com/app") is None
+    assert cdp_mod._detect_rate_limit_or_captcha("# PAGE 0\nVerify you are human", "https://gemini.google.com/app") is None
+    assert cdp_mod._detect_rate_limit_or_captcha("# page 1\nRequest limit reached", "https://gemini.google.com/app") is None
+
+    # 4. run_concurrent_pipeline via="cdp" with 2 batches sends continue_chat=False then True
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+    cdp_calls: list[dict[str, Any]] = []
+
+    def _fake_cdp_batch(task_text: str, **kwargs: Any) -> dict[str, Any]:
+        cdp_calls.append({"task_text": task_text, **kwargs})
+        if len(cdp_calls) == 1:
+            return {
+                "summary": "<<<TRANSLATIONS_START>>>\n#P0\n0\t早上好\n1\t走吧\n2\t第一行第二行\n<<<TRANSLATIONS_END>>>",
+                "chat_url": "https://gemini.google.com/app/cdp-b1",
+                "ui_mode": "cdp_direct",
+            }
+        return {
+            "summary": "<<<TRANSLATIONS_START>>>\n#P1\n0\t早上好\n1\t晚安\n<<<TRANSLATIONS_END>>>",
+            "chat_url": "https://gemini.google.com/app/cdp-b1",
+            "ui_mode": "cdp_direct",
+        }
+
+    class _DummyWorker:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_DummyWorker":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def extract_page(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def render_page(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    with (
+        patch("cli_anything.manga_translator.core.web_cdp_translator.check_cdp_health", return_value={"ok": True, "url": "http://127.0.0.1:9333"}),
+        patch.object(export_mod, "find_gemlatch_binary", side_effect=AssertionError("must not look up gemlatch binary")),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            via="cdp",
+            cdp_port=9333,
+            cdp_site="gemini",
+            batch_pages=1,
+            inpaint=False,
+            no_render=True,
+            worker_factory=_DummyWorker,
+            invoke_gemlatch_fn=_fake_cdp_batch,
+        )
+
+    assert res["ok"] is True
+    assert len(cdp_calls) == 2
+    assert cdp_calls[0]["continue_chat"] is False
+    assert cdp_calls[1]["continue_chat"] is True
+    e0 = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    e1 = next(iter(json.loads(j1.read_text(encoding="utf-8")).values()))
+    assert e0["regions"][0]["translation"] == "早上好"
+    assert e1["regions"][1]["translation"] == "晚安"
+
+
 
 
 

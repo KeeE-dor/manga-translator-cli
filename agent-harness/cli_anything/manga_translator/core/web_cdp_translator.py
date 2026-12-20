@@ -252,8 +252,14 @@ def _detect_rate_limit_or_captcha(text: str, url: str) -> Optional[tuple[str, in
     if any(marker in low_url for marker in _CAPTCHA_URL_MARKERS):
         return ("cdp_captcha_required", 4)
     raw_text = str(text or "")
-    if "<<<TRANSLATIONS_START>>>" not in raw_text and len(raw_text) <= 600:
-        low_text = raw_text.lower()
+    low_text = raw_text.lower()
+    if (
+        "<<<TRANSLATIONS_START>>>" not in raw_text
+        and len(raw_text) <= 600
+        and "\t" not in raw_text
+        and "#p" not in low_text
+        and "# page" not in low_text
+    ):
         if any(marker in low_text for marker in _CAPTCHA_TEXT_MARKERS):
             return ("cdp_captcha_required", 4)
         if any(marker in low_text for marker in _RATE_LIMIT_TEXT_MARKERS):
@@ -851,16 +857,59 @@ async def _run_cdp_interaction(
                         await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": click_x, "y": click_y})
                         await cdp.send(
                             "Input.dispatchMouseEvent",
-                            {"type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+                            {"type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "buttons": 1, "clickCount": 1},
                         )
                         await cdp.send(
                             "Input.dispatchMouseEvent",
-                            {"type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+                            {"type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "buttons": 0, "clickCount": 1},
                         )
                         clicked_send = True
                 except Exception:
                     clicked_send = False
-            if not clicked_send:
+            if clicked_send:
+                submit_threshold = max(10, len(task_text) // 2)
+                verify_submit_js = f"""
+                (() => {{
+                    const submitStopSels = {json.dumps(stop_sels)};
+                    for (const s of submitStopSels) {{
+                        const el = document.querySelector(s);
+                        if (el && el.offsetParent !== null) return true;
+                    }}
+                    const submitRespSels = {json.dumps(resp_sels)};
+                    for (const s of submitRespSels) {{
+                        const nodes = document.querySelectorAll(s);
+                        if (nodes.length > {before_count}) return true;
+                    }}
+                    const submitInputSels = {json.dumps(input_sels)};
+                    for (const s of submitInputSels) {{
+                        const el = document.querySelector(s);
+                        if (el && el.offsetParent !== null) {{
+                            const txt = (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
+                                ? (el.value || '')
+                                : (el.innerText || el.textContent || '');
+                            if (txt.trim().length < {submit_threshold}) return true;
+                            return false;
+                        }}
+                    }}
+                    return false;
+                }})()
+                """
+                submit_accepted = False
+                for _ in range(2):
+                    await asyncio.sleep(0.6)
+                    if bool(await cdp.eval_js(verify_submit_js)):
+                        submit_accepted = True
+                        break
+                if not submit_accepted:
+                    await cdp.send(
+                        "Input.dispatchKeyEvent",
+                        {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                    )
+                    await cdp.send(
+                        "Input.dispatchKeyEvent",
+                        {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                    )
+            else:
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
 
@@ -1026,7 +1075,7 @@ def invoke_web_cdp(
     global _LAST_CDP_FINISH_TS
     _ = kwargs
     endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
-    if continue_chat and _LAST_CDP_FINISH_TS > 0.0:
+    if _LAST_CDP_FINISH_TS > 0.0:
         cd_lo, cd_hi = _resolve_cooldown_range(cooldown_range)
         if cd_hi > 0.0:
             target_wait = random.uniform(cd_lo, cd_hi) if cd_hi > cd_lo else cd_lo
@@ -1034,9 +1083,12 @@ def invoke_web_cdp(
             if remaining_wait > 0.0:
                 time.sleep(remaining_wait)
     t0 = time.monotonic()
-    site_key, tab, created_new = _select_or_open_tab(endpoint, cdp_site=cdp_site)
-    tab_id = str(tab.get("id") or "")
+    site_key = ""
+    tab_id = ""
+    created_new = False
     try:
+        site_key, tab, created_new = _select_or_open_tab(endpoint, cdp_site=cdp_site)
+        tab_id = str(tab.get("id") or "")
         profile = load_cdp_site_profile(site_key, repo_root=repo_root)
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:

@@ -48,6 +48,7 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --via gemlatch --inpain
 manga-translator-cli --json translate check-cdp --cdp-port 9333 --cdp-site auto
 manga-translator-cli --json pipeline run "D:\manga\ch01" --via cdp --cdp-site gemini --inpaint --preset chinese_png
 # 如需连接远程 CDP 调试端点（默认拒绝），需显式设置环境变量 MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1 并传入 --cdp-url
+# MANGA_TRANSLATOR_CDP_COOLDOWN 控制相邻 CDP 请求间的差值冷却（秒，默认 3-8；设为 0 禁用，或如 "5-10" 自定义区间）
 # 如需自定义站点 DOM 选择器，可复制 config/cdp_selectors.example.json 为 config/cdp_selectors.json
 
 # 3. 切换默认翻译通道（config/config.json -> agent_cli）
