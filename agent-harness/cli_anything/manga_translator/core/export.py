@@ -960,7 +960,7 @@ def run_concurrent_pipeline(
                 real_send_count_ref[0] += 1
                 real_send_count = real_send_count_ref[0]
                 refresh_interval = max(0, int(prompt_refresh_every))
-                continue_chat = (real_send_count > 1) if norm_via == "gemlatch" else False
+                continue_chat = (real_send_count > 1) if norm_via in {"gemlatch", "cdp"} else False
                 include_guidelines = (
                     (not continue_chat)
                     or (refresh_interval > 0 and (real_send_count - 1) % refresh_interval == 0)
