@@ -1394,7 +1394,49 @@ function makeControl(param) {
       const raw = inp.value;
       onChanged(raw === "" && opt ? null : raw);
     };
-    wrap.appendChild(inp);
+    if (param.name === "render.font_family") {
+      const box = document.createElement("div");
+      box.style.display = "flex";
+      box.style.flexDirection = "column";
+      box.style.gap = "6px";
+      box.style.flex = "1";
+      box.appendChild(inp);
+      const fonts = Array.isArray(SCHEMA && SCHEMA.fonts) ? SCHEMA.fonts : [];
+      if (fonts.length > 0) {
+        const fontSel = document.createElement("select");
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = `-- 从 fonts/ 文件夹选择（共 ${fonts.length} 个字体）--`;
+        fontSel.appendChild(ph);
+        let matched = false;
+        fonts.forEach((f) => {
+          const fam = String(f.family || "");
+          if (!fam) return;
+          const o = document.createElement("option");
+          o.value = fam;
+          o.textContent = f.file ? `${fam} (${f.file})` : fam;
+          if (fam === inp.value) {
+            o.selected = true;
+            matched = true;
+          }
+          fontSel.appendChild(o);
+        });
+        if (!matched) ph.selected = true;
+        fontSel.onchange = () => {
+          if (fontSel.value) {
+            inp.value = fontSel.value;
+            onChanged(fontSel.value);
+          }
+        };
+        inp.addEventListener("input", () => {
+          fontSel.value = fonts.some((f) => f.family === inp.value) ? inp.value : "";
+        });
+        box.appendChild(fontSel);
+      }
+      wrap.appendChild(box);
+    } else {
+      wrap.appendChild(inp);
+    }
   }
 
   const resetBtn = document.createElement("button");
