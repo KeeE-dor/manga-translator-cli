@@ -3973,6 +3973,249 @@ def test_via_cdp_exclusivity_health_and_concurrent_pipeline(tmp_path: Path) -> N
     assert e1["regions"][1]["translation"] == "晚安"
 
 
+def test_cdp_review_fixes_unit(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+
+    from cli_anything.manga_translator.core import web_cdp_translator as cdp_mod
+
+    # 1. invalid_cdp_site -> exit_code 13
+    with pytest.raises(cdp_mod.WebCdpError) as exc_info:
+        cdp_mod.load_cdp_site_profile("unsupported_site")
+    assert exc_info.value.exit_code == 13
+    assert exc_info.value.error == "invalid_cdp_site"
+
+    with pytest.raises(cdp_mod.WebCdpError) as exc_info2:
+        cdp_mod._select_or_open_tab("http://127.0.0.1:9333", cdp_site="unsupported_site")
+    assert exc_info2.value.exit_code == 13
+    assert exc_info2.value.error == "invalid_cdp_site"
+
+    # 2. resolve_cdp_endpoint remote guard + env override
+    monkeypatch.delenv("MANGA_TRANSLATOR_ALLOW_REMOTE_CDP", raising=False)
+    assert cdp_mod.resolve_cdp_endpoint(cdp_url="http://127.0.0.1:9333/") == "http://127.0.0.1:9333"
+    assert cdp_mod.resolve_cdp_endpoint(cdp_url="http://localhost:9333") == "http://localhost:9333"
+    assert cdp_mod.resolve_cdp_endpoint(cdp_url="http://[::1]:9333") == "http://[::1]:9333"
+    with pytest.raises(cdp_mod.WebCdpError) as rem_exc:
+        cdp_mod.resolve_cdp_endpoint(cdp_url="http://192.168.1.50:9333")
+    assert rem_exc.value.exit_code == 12
+    assert rem_exc.value.error == "cdp_remote_forbidden"
+    assert cdp_mod.resolve_cdp_endpoint(cdp_url="http://192.168.1.50:9333", allow_remote=True) == "http://192.168.1.50:9333"
+    monkeypatch.setenv("MANGA_TRANSLATOR_ALLOW_REMOTE_CDP", "yes")
+    assert cdp_mod.resolve_cdp_endpoint(cdp_url="http://192.168.1.50:9333") == "http://192.168.1.50:9333"
+    monkeypatch.delenv("MANGA_TRANSLATOR_ALLOW_REMOTE_CDP", raising=False)
+
+    # 3. auto tab selection deterministic priority
+    tabs_rev = [
+        {"type": "page", "id": "t-qwen", "url": "https://chat.qwen.ai/", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/qwen"},
+        {"type": "page", "id": "t-ds", "url": "https://chat.deepseek.com/", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/ds"},
+        {"type": "page", "id": "t-gpt", "url": "https://chatgpt.com/", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/gpt"},
+        {"type": "page", "id": "t-gem", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/gem"},
+    ]
+    with patch.object(cdp_mod, "list_cdp_tabs", return_value=tabs_rev):
+        site_key, tab, created_new = cdp_mod._select_or_open_tab("http://127.0.0.1:9333", cdp_site="auto")
+    assert (site_key, tab["id"], created_new) == ("gemini", "t-gem", False)
+    with patch.object(cdp_mod, "list_cdp_tabs", return_value=tabs_rev[:-1]):
+        site_key2, tab2, created_new2 = cdp_mod._select_or_open_tab("http://127.0.0.1:9333", cdp_site="auto")
+    assert (site_key2, tab2["id"], created_new2) == ("chatgpt", "t-gpt", False)
+
+    # 4. Newly created tab is closed on failure
+    closed_tabs: list[tuple[str, str]] = []
+
+    def _fake_close(endpoint: str, tab_id: str, timeout_sec: float = 5.0) -> bool:
+        closed_tabs.append((endpoint, tab_id))
+        return True
+
+    async def _fail_interaction(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise cdp_mod.WebCdpError("boom", exit_code=12, error="cdp_connection_error")
+
+    with (
+        patch.object(
+            cdp_mod,
+            "_select_or_open_tab",
+            return_value=("gemini", {"id": "NEW_TAB_42", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/p/42"}, True),
+        ),
+        patch.object(cdp_mod, "_close_cdp_tab", side_effect=_fake_close),
+        patch.object(cdp_mod, "_run_cdp_interaction", side_effect=_fail_interaction),
+    ):
+        with pytest.raises(cdp_mod.WebCdpError):
+            cdp_mod.invoke_web_cdp("hello", cdp_port=9333, cdp_site="gemini")
+    assert closed_tabs == [("http://127.0.0.1:9333", "NEW_TAB_42")]
+
+    # 5. websockets exception wrapped as exit_code 12 (cdp_connection_error)
+    class _FakeWsError(Exception):
+        pass
+
+    fake_ws_exc = types.SimpleNamespace(WebSocketException=_FakeWsError)
+
+    def _fake_connect(*args: Any, **kwargs: Any):
+        raise _FakeWsError("socket dropped")
+
+    fake_ws_mod = types.SimpleNamespace(exceptions=fake_ws_exc, connect=_fake_connect)
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    monkeypatch.setitem(sys.modules, "websockets.exceptions", fake_ws_exc)
+
+    with pytest.raises(cdp_mod.WebCdpError) as ws_err:
+        asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "hi",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=2,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert ws_err.value.exit_code == 12
+    assert ws_err.value.error == "cdp_connection_error"
+
+    # 6. Helper fake WS for polling behavior tests (no new response + real timeout + unclosed code fence)
+    class _FakeWs:
+        def __init__(self, poll_states: list[dict[str, Any]]) -> None:
+            self._queue: list[str] = []
+            self._poll_states = list(poll_states)
+            self._poll_idx = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def send(self, raw: str) -> None:
+            req = json.loads(raw)
+            msg_id = req["id"]
+            method = req["method"]
+            params = req.get("params") or {}
+            value: Any = {}
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression") or "")
+                if expr == "window.location.href":
+                    value = "https://gemini.google.com/app/test"
+                elif "offsetParent !== null) return s;" in expr:
+                    value = "div.ql-editor"
+                elif "lastText" in expr:
+                    value = {"count": 1, "lastText": "OLD ANSWER", "sel": "model-response .markdown"}
+                elif "range.selectNodeContents" in expr:
+                    value = True
+                elif "btn.click()" in expr:
+                    value = True
+                elif "stopSels" in expr:
+                    if self._poll_idx < len(self._poll_states):
+                        value = self._poll_states[self._poll_idx]
+                        self._poll_idx += 1
+                    else:
+                        value = self._poll_states[-1]
+                else:
+                    value = None
+                self._queue.append(json.dumps({"id": msg_id, "result": {"result": {"value": value}}}))
+            else:
+                self._queue.append(json.dumps({"id": msg_id, "result": {}}))
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+    # 6a. No new response raises cdp_no_response (exit 5) with real effective_timeout (2.0s), NOT old answer
+    old_only_states = [{"generating": False, "count": 1, "text": "OLD ANSWER", "url": "https://gemini.google.com/app/test"}]
+    fake_ws_mod.connect = lambda *a, **kw: _FakeWs(old_only_states)
+
+    fake_now = [0.0]
+
+    def _adv_monotonic() -> float:
+        return fake_now[0]
+
+    async def _fast_sleep(sec: float) -> None:
+        fake_now[0] += float(sec)
+
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=_adv_monotonic),
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_fast_sleep),
+    ):
+        with pytest.raises(cdp_mod.WebCdpError) as no_resp_err:
+            asyncio.run(
+                cdp_mod._run_cdp_interaction(
+                    "ws://127.0.0.1:9333/devtools/page/1",
+                    "translate",
+                    site_key="gemini",
+                    profile=cdp_mod.load_cdp_site_profile("gemini"),
+                    timeout_sec=2,
+                    continue_chat=True,
+                    delete_old_chat_url=None,
+                    attach_files=None,
+                )
+            )
+    assert no_resp_err.value.exit_code == 5
+    assert no_resp_err.value.error == "cdp_no_response"
+    assert "2.0s" in str(no_resp_err.value)
+
+    # 6b. Unclosed code fence resets stability; closed text requires 5 stable ticks when saw_generating=False
+    unclosed = "```tsv\n0\t你好"
+    closed = "```tsv\n0\t你好\n```"
+    fence_ws = _FakeWs(
+        [
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": unclosed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+            {"generating": False, "count": 2, "text": closed, "url": "https://gemini.google.com/app/new"},
+        ]
+    )
+    fake_ws_mod.connect = lambda *a, **kw: fence_ws
+    fake_now[0] = 0.0
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=_adv_monotonic),
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_fast_sleep),
+    ):
+        res_fence = asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "translate",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=30,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert res_fence["summary"] == closed
+    assert fence_ws._poll_idx == 12
+
+    # 7. run_pipeline with via="cdp" and concurrent=False must use serial path
+    proj, _p0, _p1, _j0, _j1 = _make_two_page_workspace(tmp_path)
+    with (
+        patch.object(export_mod, "run_extract", return_value={"ok": True, "processed": 2, "failed": 0}),
+        patch.object(export_mod, "run_concurrent_pipeline", side_effect=AssertionError("must not call concurrent")),
+        patch("cli_anything.manga_translator.core.web_cdp_translator.check_cdp_health", return_value={"ok": True, "url": "http://127.0.0.1:9333"}),
+        patch(
+            "cli_anything.manga_translator.core.web_cdp_translator.invoke_web_cdp",
+            return_value={
+                "summary": "<<<TRANSLATIONS_START>>>\n# PAGE 0\n0\t早上好\n# PAGE 1\n1\t晚安\n<<<TRANSLATIONS_END>>>",
+                "chat_url": "https://gemini.google.com/app/serial",
+                "ui_mode": "cdp_direct",
+            },
+        ),
+    ):
+        serial_res = export_mod.run_pipeline(
+            proj,
+            via="cdp",
+            concurrent=False,
+            inpaint=False,
+            no_render=True,
+        )
+    assert serial_res["ok"] is True
+    assert serial_res["stages"]["translate_cdp"]["concurrent"] is False
+
+
 
 
 

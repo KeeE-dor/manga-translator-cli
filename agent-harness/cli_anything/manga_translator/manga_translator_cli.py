@@ -1721,6 +1721,18 @@ def pipeline_run(
     overwrite = bool(_pick_engine("overwrite", "cli", "overwrite", overwrite))
 
     proj = _require_or_auto_project(state, inputs)
+    if effective_via == "cdp":
+        _ignored_cdp_opts = [
+            f"--{name.replace('_', '-')}"
+            for name in ("mention", "web_model", "gemlatch_bin", "port")
+            if _from_cli(name)
+        ]
+        if _ignored_cdp_opts:
+            click.echo(
+                f"Note: {', '.join(_ignored_cdp_opts)} ignored in --via cdp mode.",
+                err=True,
+            )
+
     state.session.snapshot(f"pipeline_run:{effective_via}")
     res = run_pipeline(
         proj,

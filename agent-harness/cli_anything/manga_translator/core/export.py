@@ -2190,43 +2190,140 @@ def run_pipeline(
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
         summary["stages"]["apply"] = apply_res
     elif mode == "cdp":
-        return run_concurrent_pipeline(
-            effective_project,
-            target_lang=target_lang,
-            prompt_file=prompt_file,
-            batch_regions=batch_regions,
-            preset=preset,
-            output_dir=output_dir,
-            inpaint=inpaint,
-            no_render=no_render,
-            pages_spec=pages_spec,
-            cdp_port=cdp_port,
-            cdp_site=cdp_site,
-            cdp_url=cdp_url,
-            port=port,
-            mention=mention,
-            web_model=web_model,
-            ui_mode=ui_mode,
-            gemlatch_bin=gemlatch_bin,
-            max_retries=max_retries,
-            timeout_sec=timeout_sec,
-            gemlatch_timeout_sec=gemlatch_timeout_sec,
-            overwrite=overwrite,
-            prompt_refresh_every=prompt_refresh_every,
-            skip_on_refusal=skip_on_refusal,
-            semantic_linebreak=semantic_linebreak,
-            multimodal=multimodal,
-            multimodal_max_size=multimodal_max_size,
-            delete_old_chat=delete_old_chat,
-            batch_pages=batch_pages,
-            glossary_file=glossary_file,
-            extract_glossary=extract_glossary,
-            save_glossary=save_glossary,
-            save_glossary_name=save_glossary_name,
-            via="cdp",
-            context_size=context_size,
-            config_overrides=config_overrides,
+        from cli_anything.manga_translator.core.web_cdp_translator import (
+            WebCdpError,
+            check_cdp_health,
+            invoke_web_cdp,
         )
+
+        cdp_health = check_cdp_health(cdp_port=cdp_port, cdp_url=cdp_url, site=cdp_site)
+        if not cdp_health.get("ok"):
+            raise GemlatchError(
+                f"CDP endpoint not reachable at {cdp_health.get('url')}. "
+                f"Start Chromium/Edge with --remote-debugging-port={cdp_port}.",
+                exit_code=12,
+                error="cdp_unreachable",
+                details=cdp_health,
+            )
+
+        repo_root: Optional[Path] = None
+        try:
+            repo_root = find_repo_root()
+        except Exception:
+            repo_root = None
+        prompt_instructions = load_prompt_instructions(prompt_file, repo_root=repo_root)
+        cfg_lb_enabled, cfg_lb_prompt = _load_semantic_linebreak_config(repo_root)
+        use_semantic_lb = cfg_lb_enabled if semantic_linebreak is None else bool(semantic_linebreak)
+        lb_instructions = cfg_lb_prompt if use_semantic_lb else ""
+        extra_glossary = project.get("glossary") if isinstance(project.get("glossary"), dict) else {}
+        use_extract_glossary = (
+            load_extract_glossary_default(repo_root) if extract_glossary is None else bool(extract_glossary)
+        )
+        session_glossary = SessionGlossary()
+        session_glossary.load_initial(glossary_file, repo_root=repo_root, extra_flat=extra_glossary)
+
+        merged_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
+        skipped_batches: list[dict[str, Any]] = []
+        cdp_t0 = time.monotonic()
+        active_chat_url: Optional[str] = None
+        batches_run = 0
+        tsv_text = str(manifest.get("tsv") or "")
+        if tsv_text.strip():
+            batches_run = 1
+            raw_pages = manifest.get("pages")
+            pages_map: dict[int, list[tuple[int, str]]] = {}
+            if isinstance(raw_pages, dict):
+                for pidx, rows in raw_pages.items():
+                    pages_map[int(pidx)] = [(int(r[0]), str(r[1])) for r in rows]
+            elif isinstance(raw_pages, list):
+                for p_entry in raw_pages:
+                    if isinstance(p_entry, dict) and "page_index" in p_entry:
+                        pidx = int(p_entry["page_index"])
+                        rows = p_entry.get("regions") or []
+                        pages_map[pidx] = [
+                            (int(r["region_id"]), str(r.get("text", "")))
+                            if isinstance(r, dict)
+                            else (int(r[0]), str(r[1]))
+                            for r in rows
+                        ]
+            batch_obj = {
+                "dedup_entries": dict(manifest.get("dedup_entries") or {}),
+                "pages": pages_map,
+                "dedup_line_counts": manifest.get("dedup_line_counts") if use_semantic_lb else None,
+                "page_line_counts": manifest.get("page_line_counts") if use_semantic_lb else None,
+                "expected_dedup_ids": list(manifest.get("expected_dedup_ids") or []),
+                "expected_page_regions": list(manifest.get("expected_page_regions") or []),
+                "region_count": int(manifest.get("total_candidates") or 0),
+                "tsv": tsv_text,
+            }
+            batch_glossary = session_glossary.match_for_texts([tsv_text])
+            task_text = _build_task_prompt(
+                batch_obj,
+                target_lang=target_lang,
+                prompt_instructions=prompt_instructions,
+                glossary=batch_glossary,
+                batch_index=1,
+                total_batches=1,
+                is_retry=False,
+                include_guidelines=True,
+                line_break_instructions=lb_instructions,
+                extract_glossary=use_extract_glossary,
+            )
+            last_err: Optional[BaseException] = None
+            for attempt in range(max(1, int(max_retries))):
+                try:
+                    reply = invoke_web_cdp(
+                        task_text,
+                        cdp_port=cdp_port,
+                        cdp_url=cdp_url,
+                        cdp_site=cdp_site,
+                        timeout_sec=int(gemlatch_timeout_sec or 240),
+                        continue_chat=False,
+                        delete_old_chat_url=active_chat_url if delete_old_chat else None,
+                    )
+                    active_chat_url = str(reply.get("chat_url") or active_chat_url or "") or None
+                    summary_txt = str(reply.get("summary") or "")
+                    if _is_moderation_refusal(summary_txt) and skip_on_refusal:
+                        skipped_batches.append({"batch": 0, "reason": "moderation_refusal"})
+                        last_err = None
+                        break
+                    block = extract_translation_block(summary_txt)
+                    parsed = parse_patch_text(block)
+                    _merge_patch(merged_patch, parsed)
+                    last_err = None
+                    break
+                except WebCdpError as exc:
+                    last_err = exc
+                    if exc.exit_code in _HARD_FATAL_EXIT_CODES:
+                        raise GemlatchError(
+                            str(exc),
+                            exit_code=exc.exit_code,
+                            error=exc.error,
+                            details=exc.details,
+                        ) from exc
+            if last_err is not None:
+                if isinstance(last_err, WebCdpError):
+                    raise GemlatchError(
+                        str(last_err),
+                        exit_code=last_err.exit_code,
+                        error=last_err.error,
+                        details=last_err.details,
+                    ) from last_err
+                raise last_err
+
+        missing_info = find_missing_entries(manifest, merged_patch)
+        summary["stages"]["translate_cdp"] = {
+            "concurrent": False,
+            "cdp_site": cdp_site,
+            "batches": batches_run,
+            "translated_dedup": len(merged_patch["dedup"]),
+            "translated_regions": sum(len(v) for v in merged_patch["pages"].values()),
+            "missing": missing_info,
+            "skipped_batches": skipped_batches,
+            "elapsed_ms": round((time.monotonic() - cdp_t0) * 1000.0, 2),
+        }
+        apply_res = apply_translations(project, merged_patch, keep_original_txt=False, postprocess=True)
+        summary["stages"]["apply"] = apply_res
     else:
         trans_res = translate_via_gemlatch(
             project,
