@@ -41,6 +41,7 @@ _font_registration_ids = {}
 _font_file_signatures = {}
 _font_original_names = {}
 _font_family_aliases = {}
+_font_aliases_indexed_paths = set()
 _font_registry_revision = 0
 _project_font_paths = set()
 _hyphenator_cache = {}
@@ -427,6 +428,60 @@ def _set_family(state: FontState, family: str, style: str = ''):
     state.vertical.clear()
 
 
+def _extract_font_name_aliases(path: str) -> list[str]:
+    """Read localized family/full names (nameID 1/4/16/21) for offscreen alias lookup."""
+    if not path.lower().endswith(('.ttf', '.otf', '.ttc', '.otc')):
+        return []
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        return []
+    names: list[str] = []
+    try:
+        kw = {'fontNumber': 0} if path.lower().endswith(('.ttc', '.otc')) else {}
+        with TTFont(path, lazy=True, **kw) as font:
+            if 'name' not in font:
+                return []
+            for record in font['name'].names:
+                if record.nameID not in (1, 4, 16, 21):
+                    continue
+                try:
+                    value = record.toUnicode().strip()
+                except Exception:
+                    continue
+                if value and value not in names:
+                    names.append(value)
+    except Exception:
+        return []
+    return names
+
+
+def _index_missing_font_aliases() -> bool:
+    """Lazily populate localized (e.g. Chinese) font family aliases for registered files."""
+    added = False
+    for key in sorted(_font_families_cache.keys()):
+        if key in _font_aliases_indexed_paths:
+            continue
+        _font_aliases_indexed_paths.add(key)
+        if not os.path.exists(key):
+            continue
+        aliases = _extract_font_name_aliases(key)
+        if not aliases:
+            continue
+        merged = list(_font_original_names.get(key) or ())
+        changed = False
+        for name in aliases:
+            if name not in merged:
+                merged.append(name)
+                changed = True
+        if changed:
+            _font_original_names[key] = tuple(merged)
+            added = True
+    if added:
+        _font_registry_changed()
+    return added
+
+
 def _match_family(requested: str):
     """在 Qt 字体库中解析家族名；返回可用家族名或 None。"""
     if not requested:
@@ -469,8 +524,12 @@ def set_font(font: str):
     _register_project_fonts()
     requested_family, requested_style = _split_font_value(requested)
     family = _match_family(requested_family)
+    if family is None and requested and _index_missing_font_aliases():
+        family = _match_family(requested_family)
     if family is None and requested and _register_system_fonts():
         family = _match_family(requested_family)
+        if family is None and _index_missing_font_aliases():
+            family = _match_family(requested_family)
     if family is not None and qt_family_is_ambiguous(family):
         logger.warning('Bracketed font family may not match correctly in Qt: %s', family)
     if family is None:
