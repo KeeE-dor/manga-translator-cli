@@ -21,6 +21,7 @@ from cli_anything.manga_translator.core.gemlatch_translator import (
     _delete_cdp_gemini_chat,
     _invoke_gemlatch,
     _is_moderation_refusal,
+    _is_transient_tool_error,
     _load_semantic_linebreak_config,
     _merge_patch,
     _prepare_batch_attachments,
@@ -1027,6 +1028,7 @@ def run_concurrent_pipeline(
                 page_patch = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
                 _merge_patch(gemlatch_patch, page_patch)
                 last_refusal = batch_refusal or ((not block) and _is_moderation_refusal(report))
+                last_tool_error = (not block) and _is_transient_tool_error(report)
                 missing_info = find_missing_entries(batch_obj, gemlatch_patch)
                 main_raw_reply = str(report.get("summary") or "") if isinstance(report, dict) else ""
                 append_gemlatch_log(
@@ -1041,6 +1043,7 @@ def run_concurrent_pipeline(
                         "missing_count": missing_info["missing_count"],
                         "missing_ids": format_missing_ids(missing_info),
                         "refusal": last_refusal,
+                        "tool_error": last_tool_error,
                         "chat_url": report.get("chat_url") if isinstance(report, dict) else None,
                         "reply_excerpt": main_raw_reply[:600],
                         "raw_reply": main_raw_reply,
@@ -1059,10 +1062,21 @@ def run_concurrent_pipeline(
                 done_pages = [p for p in active_pages if not missing_by_page.get(p)]
                 fallback_pages = [p for p in active_pages if missing_by_page.get(p)]
 
-                # On first batch-level refusal for a multi-page batch, open a fresh chat
-                # with full guidelines + previous pages context and retry the WHOLE batch once
-                # before degrading to single-page retries.
-                if fallback_pages and len(active_pages) > 1 and last_refusal and not stop_event.is_set():
+                # On first batch-level refusal OR transient MCP/tool error (e.g. DEADLINE_EXCEEDED,
+                # maximum number of tool calls, get_pending_task) for a multi-page batch, open a
+                # fresh chat with full guidelines + previous pages context and retry the WHOLE batch
+                # once before degrading to single-page retries.
+                if (
+                    fallback_pages
+                    and len(active_pages) > 1
+                    and (last_refusal or last_tool_error)
+                    and not stop_event.is_set()
+                ):
+                    br_stage = (
+                        "batch_tool_error_retry"
+                        if (last_tool_error and not last_refusal)
+                        else "batch_refusal_retry"
+                    )
                     real_send_count_ref[0] += 1
                     retry_batch_obj = batch_obj
                     retry_texts = [
@@ -1133,7 +1147,7 @@ def run_concurrent_pipeline(
                         batch_retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
                     req_log_br: dict[str, Any] = {
                         "event": "page_translate_request",
-                        "stage": "batch_refusal_retry",
+                        "stage": br_stage,
                         "page": active_pages[0],
                         "pages": active_pages,
                         "attempt": 1,
@@ -1163,7 +1177,7 @@ def run_concurrent_pipeline(
                             log_path,
                             {
                                 "event": "page_translate_error",
-                                "stage": "batch_refusal_retry",
+                                "stage": br_stage,
                                 "page": active_pages[0],
                                 "pages": active_pages,
                                 "attempt": 1,
@@ -1202,7 +1216,7 @@ def run_concurrent_pipeline(
                         log_path,
                         {
                             "event": "page_translate_response",
-                            "stage": "batch_refusal_retry",
+                            "stage": br_stage,
                             "page": active_pages[0],
                             "pages": active_pages,
                             "attempt": 1,

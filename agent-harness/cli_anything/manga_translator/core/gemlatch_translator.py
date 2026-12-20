@@ -81,6 +81,26 @@ def append_gemlatch_log(log_path: Optional[Path], event: dict[str, Any]) -> None
     append_run_log(log_path, event)
 
 
+_TRANSIENT_TOOL_ERROR_PATTERN = re.compile(
+    r"(maximum number of tool calls|no tool calls remaining|DEADLINE_EXCEEDED|"
+    r"get_pending_task|did not respond within\s+\d[\d,]*\s*ms|"
+    r"no response received within\s+\d[\d,]*\s*ms)",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_tool_error(payload: Any) -> bool:
+    """Return True if a GemLatch report/error indicates MCP tunnel timeout or tool-call exhaustion."""
+    if payload is None:
+        return False
+    if isinstance(payload, str):
+        return bool(_TRANSIENT_TOOL_ERROR_PATTERN.search(payload))
+    if isinstance(payload, dict):
+        texts = _iter_strings(payload, depth=0)
+        return any(_TRANSIENT_TOOL_ERROR_PATTERN.search(t) for t in texts)
+    return bool(_TRANSIENT_TOOL_ERROR_PATTERN.search(str(payload)))
+
+
 def _is_moderation_refusal(payload: Any) -> bool:
     """Return True if a GemLatch report or error message looks like a safety/moderation refusal."""
     if payload is None:
@@ -1221,6 +1241,7 @@ def translate_via_gemlatch(
             missing_info = find_missing_entries(batch, batch_patch)
             retry_round = 0
             last_refusal = (not block) and _is_moderation_refusal(report)
+            last_tool_error = (not block) and _is_transient_tool_error(report)
             raw_reply_0 = str(report.get("summary") or "") if isinstance(report, dict) else ""
             append_gemlatch_log(
                 log_path,
@@ -1233,6 +1254,7 @@ def translate_via_gemlatch(
                     "missing_count": missing_info["missing_count"],
                     "missing_ids": format_missing_ids(missing_info),
                     "refusal": last_refusal,
+                    "tool_error": last_tool_error,
                     "chat_url": report.get("chat_url") if isinstance(report, dict) else None,
                     "reply_excerpt": raw_reply_0[:600],
                     "raw_reply": raw_reply_0,
@@ -1243,7 +1265,8 @@ def translate_via_gemlatch(
                 },
             )
             batch_pages_dict = batch.get("pages") or {}
-            if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0 and last_refusal:
+            if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0 and (last_refusal or last_tool_error):
+                br_stage = "batch_tool_error_retry" if (last_tool_error and not last_refusal) else "batch_refusal_retry"
                 br_glossary = session_glossary.match_for_texts(_batch_source_texts(batch))
                 br_task = _build_task_prompt(
                     batch,
@@ -1271,7 +1294,7 @@ def translate_via_gemlatch(
                     log_path,
                     {
                         "event": "batch_request",
-                        "stage": "batch_refusal_retry",
+                        "stage": br_stage,
                         "batch": batch_idx,
                         "attempt": 1,
                         "pages": sorted(batch_pages_dict.keys()),
@@ -1310,7 +1333,7 @@ def translate_via_gemlatch(
                         log_path,
                         {
                             "event": "batch_error",
-                            "stage": "batch_refusal_retry",
+                            "stage": br_stage,
                             "batch": batch_idx,
                             "attempt": 1,
                             "exit_code": exc.exit_code,
@@ -1346,7 +1369,7 @@ def translate_via_gemlatch(
                     log_path,
                     {
                         "event": "batch_response",
-                        "stage": "batch_refusal_retry",
+                        "stage": br_stage,
                         "batch": batch_idx,
                         "attempt": 1,
                         "elapsed_ms": br_elapsed_ms,

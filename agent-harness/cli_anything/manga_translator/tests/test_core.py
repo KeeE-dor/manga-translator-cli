@@ -3793,6 +3793,72 @@ def test_run_logger_settings_cache_and_clean_logs(tmp_path: Path, monkeypatch: p
     assert len(list_run_logs()) == 2
 
 
+def test_gemlatch_transient_tool_error_retries_whole_batch_in_fresh_chat(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+
+    assert gl_mod._is_transient_tool_error(
+        "Calling the Gemlatch get_pending_task tool timed out (DEADLINE_EXCEEDED: no response received within 20,000 ms)."
+    )
+    assert gl_mod._is_transient_tool_error(
+        "I couldn't call get_pending_task because the maximum number of tool calls has been reached for this turn."
+    )
+    assert gl_mod._is_transient_tool_error("no tool calls remaining in this one")
+    assert not gl_mod._is_transient_tool_error("normal translation failure")
+
+    calls: list[dict[str, Any]] = []
+
+    def _fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append({"task_text": task_text, **kwargs})
+        if len(calls) == 1:
+            return {
+                "summary": (
+                    "I couldn't call get_pending_task because the maximum number of tool calls "
+                    "has been reached for this turn."
+                ),
+                "chat_url": "https://gemini.google.com/app/stale-chat",
+            }
+        return {
+            "summary": (
+                "<<<TRANSLATIONS_START>>>\n"
+                "#P0\n"
+                "0\t早上好\n"
+                "1\t你好\n"
+                "2\t第一行[BR]第二行\n"
+                "#P1\n"
+                "0\t早上好\n"
+                "1\t晚安\n"
+                "<<<TRANSLATIONS_END>>>"
+            ),
+            "chat_url": "https://gemini.google.com/app/fresh-chat",
+        }
+
+    manifest = export_manifest(proj, untranslated_only=True, dedup=False, skip_punct=True)
+
+    with (
+        patch.object(gl_mod, "find_gemlatch_binary", return_value="gemlatch.exe"),
+        patch.object(gl_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(gl_mod, "_invoke_gemlatch", side_effect=_fake_invoke),
+    ):
+        res = gl_mod.translate_via_gemlatch(
+            proj,
+            manifest,
+            batch_pages=5,
+            delete_old_chat=True,
+            max_retries=2,
+            skip_on_refusal=True,
+        )
+
+    assert res["ok"] is True
+    assert len(calls) == 2
+    # Second call must be a fresh chat retrying the WHOLE batch (both P0 and P1), deleting the old chat
+    assert calls[1]["continue_chat"] is False
+    assert calls[1]["delete_old_chat_url"] == "https://gemini.google.com/app/stale-chat"
+    assert "#P0" in calls[1]["task_text"] and "#P1" in calls[1]["task_text"]
+    assert res["patch"]["pages"][0][0] == {"translation": "早上好"}
+    assert res["patch"]["pages"][1][1] == {"translation": "晚安"}
+
+
+
 
 
 
