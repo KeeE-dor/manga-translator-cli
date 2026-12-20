@@ -889,7 +889,16 @@ def _invoke_gemlatch(
             old_id = _extract_gemini_chat_id(delete_old_chat_url)
             new_id = _extract_gemini_chat_id(new_chat_url)
             if old_id and old_id != new_id:
-                _delete_cdp_gemini_chat(cdp_port, old_id)
+                deleted_ok = _delete_cdp_gemini_chat(cdp_port, old_id)
+                print(
+                    f"[gemlatch] delete_old_chat id={old_id} new_id={new_id or 'none'} deleted={deleted_ok}",
+                    file=sys.stderr,
+                )
+            elif old_id:
+                print(
+                    f"[gemlatch] skip delete_old_chat id={old_id} (same as new chat id)",
+                    file=sys.stderr,
+                )
         if old_gemini_tabs:
             _close_stale_cdp_gemini_tabs(cdp_port, old_gemini_tabs, keep_chat_url=new_chat_url)
 
