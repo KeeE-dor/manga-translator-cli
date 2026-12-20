@@ -4529,6 +4529,194 @@ def test_cdp_incomplete_and_cli_error_message(monkeypatch) -> None:
     assert "detail" not in payload
 
 
+def test_cdp_anti_detection_hardening(monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+
+    from cli_anything.manga_translator.core import web_cdp_translator as cdp_mod
+
+    class _FakeWsRecording:
+        def __init__(self, reply_text: str, send_rect: Any, url: str = "https://gemini.google.com/app/test") -> None:
+            self._reply_text = reply_text
+            self._send_rect = send_rect
+            self._url = url
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def __aenter__(self) -> "_FakeWsRecording":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self._last_id = msg["id"]
+            self._last_method = msg["method"]
+            self._last_params = msg.get("params") or {}
+            self.calls.append((self._last_method, self._last_params))
+
+        async def recv(self) -> str:
+            if self._last_method == "Runtime.evaluate":
+                expr = str(self._last_params.get("expression") or "")
+                if "stopSels" in expr:
+                    val: Any = {"generating": False, "count": 1, "text": self._reply_text, "url": self._url}
+                elif "lastText" in expr:
+                    val = {"count": 0, "lastText": ""}
+                elif "getBoundingClientRect" in expr:
+                    val = self._send_rect
+                elif "focus" in expr:
+                    val = True
+                elif "v.length" in expr:
+                    val = 100
+                elif "window.location.href" in expr:
+                    val = self._url
+                else:
+                    val = "ok"
+                return json.dumps({"id": self._last_id, "result": {"result": {"value": val}}})
+            return json.dumps({"id": self._last_id, "result": {}})
+
+    fake_ws_mod = types.ModuleType("websockets")
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    # 1. Plain-text mode skips Runtime.enable and DOM.enable, uses native mouse events when send button rect exists
+    ws_mouse = _FakeWsRecording(
+        "<<<TRANSLATIONS_START>>>\n0\t你好\n<<<TRANSLATIONS_END>>>",
+        {"x": 420.0, "y": 760.0, "width": 36.0, "height": 36.0},
+    )
+    fake_ws_mod.connect = lambda *a, **kw: ws_mouse
+    with patch.object(cdp_mod.asyncio, "sleep", side_effect=_no_sleep):
+        res_ok = asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "Output <<<TRANSLATIONS_START>>> and <<<TRANSLATIONS_END>>>",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=10,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert "<<<TRANSLATIONS_END>>>" in res_ok["summary"]
+    methods_mouse = [m for m, _ in ws_mouse.calls]
+    assert "Runtime.enable" not in methods_mouse
+    assert "DOM.enable" not in methods_mouse
+    mouse_types = [p.get("type") for m, p in ws_mouse.calls if m == "Input.dispatchMouseEvent"]
+    assert mouse_types == ["mouseMoved", "mousePressed", "mouseReleased"]
+    for m, p in ws_mouse.calls:
+        if m == "Input.dispatchMouseEvent":
+            assert abs(p["x"] - 420.0) <= 2.0
+            assert abs(p["y"] - 760.0) <= 2.0
+            if p["type"] in ("mousePressed", "mouseReleased"):
+                assert p["button"] == "left"
+                assert p["clickCount"] == 1
+
+    # 2. Missing send button rect falls back to Enter keyDown/keyUp
+    ws_key = _FakeWsRecording("ok reply", None)
+    fake_ws_mod.connect = lambda *a, **kw: ws_key
+    with patch.object(cdp_mod.asyncio, "sleep", side_effect=_no_sleep):
+        asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "hello",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=10,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    key_events = [(p.get("type"), p.get("key")) for m, p in ws_key.calls if m == "Input.dispatchKeyEvent"]
+    assert key_events == [("keyDown", "Enter"), ("keyUp", "Enter")]
+    assert not any(m == "Input.dispatchMouseEvent" for m, _ in ws_key.calls)
+
+    # 3. _detect_rate_limit_or_captcha handles rate limit, captcha, challenge URL, and ignores manga translations
+    assert cdp_mod._detect_rate_limit_or_captcha("Too many requests, try again later.", "https://gemini.google.com/app") == (
+        "cdp_rate_limited",
+        15,
+    )
+    assert cdp_mod._detect_rate_limit_or_captcha("请求过于频繁，请稍后再试", "https://gemini.google.com/app") == (
+        "cdp_rate_limited",
+        15,
+    )
+    assert cdp_mod._detect_rate_limit_or_captcha("Please verify you are human", "https://gemini.google.com/app") == (
+        "cdp_captcha_required",
+        4,
+    )
+    assert cdp_mod._detect_rate_limit_or_captcha("", "https://www.google.com/sorry/index") == (
+        "cdp_captcha_required",
+        4,
+    )
+    assert cdp_mod._detect_rate_limit_or_captcha("", "https://example.com/cdn-cgi/challenge-platform/h/b") == (
+        "cdp_captcha_required",
+        4,
+    )
+    assert (
+        cdp_mod._detect_rate_limit_or_captcha(
+            "<<<TRANSLATIONS_START>>>\n0\tToo many requests! Are you a robot?\n<<<TRANSLATIONS_END>>>",
+            "https://gemini.google.com/app",
+        )
+        is None
+    )
+
+    # 4. Polling loop raises WebCdpError(exit_code=15, error="cdp_rate_limited") immediately
+    ws_rl = _FakeWsRecording("You've reached your limit. Please try again later.", {"x": 100.0, "y": 100.0, "width": 30.0, "height": 30.0})
+    fake_ws_mod.connect = lambda *a, **kw: ws_rl
+    with (
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_no_sleep),
+        pytest.raises(cdp_mod.WebCdpError) as rl_err,
+    ):
+        asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "translate",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=30,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert rl_err.value.exit_code == 15
+    assert rl_err.value.error == "cdp_rate_limited"
+
+    # 5. Cooldown respects MANGA_TRANSLATOR_CDP_COOLDOWN=0 and explicit short range
+    sleep_calls: list[float] = []
+
+    async def _fake_interaction(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"summary": "done", "chat_url": "https://gemini.google.com/app/c1"}
+
+    monkeypatch.setenv("MANGA_TRANSLATOR_CDP_COOLDOWN", "0")
+    monkeypatch.setattr(cdp_mod, "_LAST_CDP_FINISH_TS", cdp_mod.time.monotonic())
+    with (
+        patch.object(cdp_mod, "_select_or_open_tab", return_value=("gemini", {"id": "t1", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/p"}, False)),
+        patch.object(cdp_mod, "_run_cdp_interaction", side_effect=_fake_interaction),
+        patch.object(cdp_mod.time, "sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+    ):
+        cdp_mod.invoke_web_cdp("batch 2", cdp_port=9333, cdp_site="gemini", continue_chat=True)
+    assert sleep_calls == []
+
+    monkeypatch.delenv("MANGA_TRANSLATOR_CDP_COOLDOWN", raising=False)
+    fake_clock = [100.0]
+    monkeypatch.setattr(cdp_mod, "_LAST_CDP_FINISH_TS", 99.98)
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=lambda: fake_clock[0]),
+        patch.object(cdp_mod, "_select_or_open_tab", return_value=("gemini", {"id": "t1", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/p"}, False)),
+        patch.object(cdp_mod, "_run_cdp_interaction", side_effect=_fake_interaction),
+        patch.object(cdp_mod.time, "sleep", side_effect=lambda s: sleep_calls.append(float(s))),
+    ):
+        cdp_mod.invoke_web_cdp("batch 3", cdp_port=9333, cdp_site="gemini", continue_chat=True, cooldown_range=(0.05, 0.06))
+    assert len(sleep_calls) == 1
+    assert 0.025 <= sleep_calls[0] <= 0.045
+
+
+
 
 
 

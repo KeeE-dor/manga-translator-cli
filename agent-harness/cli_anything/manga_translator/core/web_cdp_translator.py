@@ -14,6 +14,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -219,9 +220,68 @@ SITE_PROFILES: dict[str, dict[str, Any]] = {
 
 _THINKING_PLACEHOLDERS = frozenset({"thinking...", "thinking", "思考中...", "思考中", "…", "..."})
 _POLL_INTERVAL_SEC = 0.8
+_SEND_PRE_DELAY_RANGE = (0.55, 1.35)
+_BATCH_COOLDOWN_RANGE = (3.0, 8.0)
+_LAST_CDP_FINISH_TS: float = 0.0
 _AUTO_SITE_PRIORITY = ("gemini", "chatgpt", "deepseek", "claude", "aistudio", "qwen")
 _LOCAL_CDP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+_CAPTCHA_URL_MARKERS = ("/cdn-cgi/challenge-platform", "google.com/sorry", "/captcha")
+_CAPTCHA_TEXT_MARKERS = (
+    "verify you are human",
+    "unusual traffic",
+    "complete the captcha",
+    "cloudflare turnstile",
+    "are you a robot",
+)
+_RATE_LIMIT_TEXT_MARKERS = (
+    "too many requests",
+    "you've reached your limit",
+    "reached your usage cap",
+    "rate limit exceeded",
+    "request limit reached",
+    "请求过于频繁",
+    "已达到使用上限",
+)
+
+
+def _detect_rate_limit_or_captcha(text: str, url: str) -> Optional[tuple[str, int]]:
+    """Detect captcha/challenge pages or rate-limit responses without false positives on manga text."""
+    low_url = str(url or "").lower()
+    if any(marker in low_url for marker in _CAPTCHA_URL_MARKERS):
+        return ("cdp_captcha_required", 4)
+    raw_text = str(text or "")
+    if "<<<TRANSLATIONS_START>>>" not in raw_text and len(raw_text) <= 600:
+        low_text = raw_text.lower()
+        if any(marker in low_text for marker in _CAPTCHA_TEXT_MARKERS):
+            return ("cdp_captcha_required", 4)
+        if any(marker in low_text for marker in _RATE_LIMIT_TEXT_MARKERS):
+            return ("cdp_rate_limited", 15)
+    return None
+
+
+def _resolve_cooldown_range(cooldown_range: Optional[tuple[float, float]] = None) -> tuple[float, float]:
+    """Resolve effective batch cooldown range (seconds) from argument or env override."""
+    if cooldown_range is not None:
+        lo = max(0.0, float(cooldown_range[0]))
+        hi = max(0.0, float(cooldown_range[1]))
+        return (min(lo, hi), max(lo, hi))
+    raw = os.environ.get("MANGA_TRANSLATOR_CDP_COOLDOWN", "").strip()
+    if not raw:
+        return _BATCH_COOLDOWN_RANGE
+    if raw == "0":
+        return (0.0, 0.0)
+    try:
+        if "-" in raw:
+            parts = raw.split("-", 1)
+            lo = max(0.0, float(parts[0].strip()))
+            hi = max(0.0, float(parts[1].strip()))
+            return (min(lo, hi), max(lo, hi))
+        val = max(0.0, float(raw))
+        return (val, val)
+    except ValueError:
+        return _BATCH_COOLDOWN_RANGE
 
 
 def resolve_cdp_endpoint(
@@ -539,8 +599,6 @@ async def _run_cdp_interaction(
         async with websockets.connect(ws_url, max_size=32 * 1024 * 1024, ping_interval=20, ping_timeout=20) as ws:
             cdp = _CdpSession(ws)
             await cdp.send("Page.enable")
-            await cdp.send("Runtime.enable")
-            await cdp.send("DOM.enable")
             await cdp.send("Page.bringToFront")
 
             if not continue_chat:
@@ -604,6 +662,15 @@ async def _run_cdp_interaction(
                         error="cdp_login_required",
                         details={"site": site_key, "url": cur_url},
                     )
+                blocked = _detect_rate_limit_or_captcha("", cur_url)
+                if blocked is not None:
+                    err_code, code = blocked
+                    raise WebCdpError(
+                        f"Detected {err_code} on '{site_key}' ({cur_url}).",
+                        exit_code=code,
+                        error=err_code,
+                        details={"site": site_key, "url": cur_url},
+                    )
                 probe_js = f"""
                 (() => {{
                     const sels = {json.dumps(input_sels)};
@@ -651,6 +718,7 @@ async def _run_cdp_interaction(
                             before_preview_count = 0
                     uploaded_any = False
                     try:
+                        await cdp.send("DOM.enable")
                         doc = await cdp.send("DOM.getDocument", {"depth": -1})
                         root_id = (doc.get("root") or {}).get("nodeId")
                         if root_id:
@@ -729,7 +797,7 @@ async def _run_cdp_interaction(
                     error="cdp_focus_failed",
                 )
             await cdp.send("Input.insertText", {"text": task_text}, timeout=30.0)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(random.uniform(*_SEND_PRE_DELAY_RANGE))
 
             if len(task_text) > 20:
                 read_len_js = f"""
@@ -753,21 +821,45 @@ async def _run_cdp_interaction(
                     prompt_expected_len = len(task_text)
                     prompt_inserted_len = int(actual_len)
 
-            # Click send button, fallback to pressing Enter
-            send_js = f"""
+            # Click send button via native CDP mouse events (isTrusted: true), fallback to pressing Enter
+            send_rect_js = f"""
             (() => {{
                 const sels = {json.dumps(send_sels)};
                 for (const s of sels) {{
                     const btn = document.querySelector(s);
                     if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && btn.offsetParent !== null) {{
-                        btn.click();
-                        return true;
+                        const r = btn.getBoundingClientRect();
+                        if (r && r.width > 0 && r.height > 0) {{
+                            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }};
+                        }}
                     }}
                 }}
-                return false;
+                return null;
             }})()
             """
-            clicked_send = bool(await cdp.eval_js(send_js))
+            clicked_send = False
+            btn_rect = await cdp.eval_js(send_rect_js)
+            if isinstance(btn_rect, dict):
+                try:
+                    width = float(btn_rect.get("width") or 0.0)
+                    height = float(btn_rect.get("height") or 0.0)
+                    if width > 0.0 and height > 0.0:
+                        jitter_x = min(2.0, width * 0.15)
+                        jitter_y = min(2.0, height * 0.15)
+                        click_x = float(btn_rect["x"]) + random.uniform(-jitter_x, jitter_x)
+                        click_y = float(btn_rect["y"]) + random.uniform(-jitter_y, jitter_y)
+                        await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": click_x, "y": click_y})
+                        await cdp.send(
+                            "Input.dispatchMouseEvent",
+                            {"type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+                        )
+                        await cdp.send(
+                            "Input.dispatchMouseEvent",
+                            {"type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+                        )
+                        clicked_send = True
+                except Exception:
+                    clicked_send = False
             if not clicked_send:
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
@@ -815,6 +907,15 @@ async def _run_cdp_interaction(
                 current_url = str(state.get("url") or current_url)
 
                 has_new = (cur_count > before_count) or (bool(cur_text) and cur_text != before_text)
+                blocked = _detect_rate_limit_or_captcha(cur_text if has_new else "", current_url)
+                if blocked is not None:
+                    err_code, code = blocked
+                    raise WebCdpError(
+                        f"Detected {err_code} on '{site_key}' ({current_url}).",
+                        exit_code=code,
+                        error=err_code,
+                        details={"site": site_key, "url": current_url},
+                    )
                 is_placeholder = cur_text.lower() in _THINKING_PLACEHOLDERS
 
                 if has_new and cur_text and not is_placeholder:
@@ -918,11 +1019,20 @@ def invoke_web_cdp(
     continue_chat: bool = False,
     delete_old_chat_url: Optional[str] = None,
     repo_root: Optional[Path] = None,
+    cooldown_range: Optional[tuple[float, float]] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Submit ``task_text`` directly to a logged-in web AI tab via raw CDP (``websockets``)."""
+    global _LAST_CDP_FINISH_TS
     _ = kwargs
     endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
+    if continue_chat and _LAST_CDP_FINISH_TS > 0.0:
+        cd_lo, cd_hi = _resolve_cooldown_range(cooldown_range)
+        if cd_hi > 0.0:
+            target_wait = random.uniform(cd_lo, cd_hi) if cd_hi > cd_lo else cd_lo
+            remaining_wait = target_wait - (time.monotonic() - _LAST_CDP_FINISH_TS)
+            if remaining_wait > 0.0:
+                time.sleep(remaining_wait)
     t0 = time.monotonic()
     site_key, tab, created_new = _select_or_open_tab(endpoint, cdp_site=cdp_site)
     tab_id = str(tab.get("id") or "")
@@ -979,6 +1089,8 @@ def invoke_web_cdp(
                 details={"site": site_key, "error": str(exc)},
             ) from exc
         raise
+    finally:
+        _LAST_CDP_FINISH_TS = time.monotonic()
 
     res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
     return res
