@@ -608,6 +608,36 @@ def config_engine_reset(state: _CliState) -> None:
     _emit(state, {"ok": True, "config_path": str(saved)}, f"Reset engine config at {saved}")
 
 
+@config.command("ui")
+@click.option("--port", default=8765, type=int, show_default=True, help="Local HTTP port for the visual config editor.")
+@click.option("--no-browser", is_flag=True, help="Do not automatically open the default browser.")
+@click.option(
+    "--export",
+    "export_path",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Export a standalone offline HTML editor instead of starting a local server.",
+)
+@_PASS_STATE
+@_handle_errors
+def config_ui(state: _CliState, port: int, no_browser: bool, export_path: Optional[str]) -> None:
+    """Open a lightweight visual web UI to edit ``config/config.json`` (or export a standalone HTML)."""
+    from cli_anything.manga_translator.core.config_ui import export_config_ui_html, serve_config_ui
+
+    if export_path:
+        out = export_config_ui_html(Path(export_path))
+        _emit(state, {"ok": True, "html_path": str(out)}, f"Exported visual config editor to {out}")
+        return
+    if state.dry_run:
+        _emit(
+            state,
+            {"ok": True, "url": f"http://127.0.0.1:{port}/", "dry_run": True},
+            f"[dry-run] Would start visual config UI at http://127.0.0.1:{port}/",
+        )
+        return
+    serve_config_ui(port=port, open_browser=not no_browser)
+
+
 # ---------------------------------------------------------------------------
 # extract group
 # ---------------------------------------------------------------------------

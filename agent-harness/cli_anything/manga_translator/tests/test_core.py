@@ -3268,3 +3268,35 @@ def test_cli_reset_unified_config_does_not_nest_engine_sections(tmp_path: Path, 
     assert "agent_cli" not in data["agent_cli"]
 
 
+def test_config_ui_schema_save_and_export(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.config_ui import (
+        apply_config_ui_payload,
+        build_config_ui_schema,
+        export_config_ui_html,
+    )
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    schema = build_config_ui_schema(repo_root=fake_repo)
+    assert any(s["id"] == "quick" for s in schema["sections"])
+    assert any(p["name"] == "agent_cli.via" for p in schema["params"])
+    assert any(p["name"] == "ocr.ocr" for p in schema["params"])
+
+    payload = dict(schema["config"])
+    payload["detector"] = dict(payload["detector"], detection_size=1536)
+    payload["agent_cli"] = dict(payload["agent_cli"], via="gemlatch", batch_pages=8)
+    saved = apply_config_ui_payload(payload, repo_root=fake_repo)
+    written = json.loads(saved.read_text(encoding="utf-8"))
+    assert written["detector"]["detection_size"] == 1536
+    assert written["agent_cli"]["via"] == "gemlatch"
+    assert written["agent_cli"]["batch_pages"] == 8
+
+    html_out = tmp_path / "config_ui.html"
+    exported = export_config_ui_html(html_out, repo_root=fake_repo)
+    html_text = exported.read_text(encoding="utf-8")
+    assert "manga-translator-cli 调参面板" in html_text
+    assert "__EMBEDDED_SCHEMA__" not in html_text
+    assert '"detection_size": 1536' in html_text
+
+
+
