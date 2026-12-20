@@ -123,7 +123,7 @@
     "batch_concurrent": false,
     "format": null,
     "save_quality": 100,
-    "overwrite": false,
+    "overwrite": true,
     "skip_no_text": false,
     "save_text": false,
     "export_from_local_json": false,
@@ -141,25 +141,21 @@
   "agent_cli": {
     "via": "agent",
     "concurrent": true,
-    "target_lang": "CHS",
     "prompt_file": null,
     "batch_pages": 5,
     "batch_regions": 150,
     "max_retries": 3,
     "prompt_refresh_every": 30,
     "skip_on_refusal": true,
-    "semantic_linebreak": null,
     "multimodal": false,
     "multimodal_max_size": 1280,
     "delete_old_chat": true,
     "glossary": null,
-    "extract_glossary": null,
     "save_glossary": false,
     "save_glossary_name": null,
     "preset": "chinese_png",
     "inpaint": true,
     "render": true,
-    "overwrite": true,
     "port": 3006,
     "cdp_port": 9333,
     "mention": "Gemlatch",
@@ -171,7 +167,6 @@
     "daemon_idle_timeout": 600,
     "api_provider": null,
     "api_model": null,
-    "api_base": null,
-    "context_size": null
+    "api_base": null
   }
 }

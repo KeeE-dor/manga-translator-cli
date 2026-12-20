@@ -13,28 +13,37 @@ CLI_CONFIG_EXAMPLE_FILENAME = "config-example.json"
 LEGACY_CLI_CONFIG_FILENAME = "cli_config.json"
 LEGACY_CLI_CONFIG_EXAMPLE_FILENAME = "cli_config.example.json"
 
+# Keys that live solely in engine config sections (single source of truth).
+# Any legacy duplicates inside agent_cli are stripped on load/save.
+DEPRECATED_AGENT_CLI_KEYS: frozenset[str] = frozenset(
+    {
+        "self_translate",
+        "target_lang",
+        "semantic_linebreak",
+        "extract_glossary",
+        "overwrite",
+        "context_size",
+    }
+)
+
 DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "via": "agent",
     "concurrent": True,
-    "target_lang": "CHS",
     "prompt_file": None,
     "batch_pages": 5,
     "batch_regions": 150,
     "max_retries": 3,
     "prompt_refresh_every": 30,
     "skip_on_refusal": True,
-    "semantic_linebreak": None,
     "multimodal": False,
     "multimodal_max_size": 1280,
     "delete_old_chat": True,
     "glossary": None,
-    "extract_glossary": None,
     "save_glossary": False,
     "save_glossary_name": None,
     "preset": "chinese_png",
     "inpaint": True,
     "render": True,
-    "overwrite": True,
     "port": 3006,
     "cdp_port": 9333,
     "mention": "Gemlatch",
@@ -47,7 +56,6 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "api_provider": None,
     "api_model": None,
     "api_base": None,
-    "context_size": None,
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(
@@ -107,7 +115,8 @@ def load_cli_config(repo_root: Optional[Path] = None) -> dict[str, Any]:
     user_data = _read_json_dict(user_path)
     if isinstance(user_data.get("agent_cli"), dict):
         merged.update(user_data["agent_cli"])
-    merged.pop("self_translate", None)
+    for deprecated in DEPRECATED_AGENT_CLI_KEYS:
+        merged.pop(deprecated, None)
     return merged
 
 
@@ -119,7 +128,8 @@ def save_cli_config(config_data: dict[str, Any], repo_root: Optional[Path] = Non
     if not full_cfg:
         full_cfg = _read_json_dict(example_path)
     cleaned = dict(config_data)
-    cleaned.pop("self_translate", None)
+    for deprecated in DEPRECATED_AGENT_CLI_KEYS:
+        cleaned.pop(deprecated, None)
     full_cfg["agent_cli"] = cleaned
     tmp_path = user_path.with_suffix(".json.tmp")
     tmp_path.write_text(

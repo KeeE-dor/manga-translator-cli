@@ -1579,6 +1579,7 @@ def pipeline_run(
     engine_overrides = extract_engine_overrides(engine_kwargs)
     ctx = click.get_current_context()
     cli_cfg = load_cli_config()
+    engine_cfg = load_engine_config()
 
     def _from_cli(param_name: str) -> bool:
         return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
@@ -1589,6 +1590,14 @@ def pipeline_run(
         key = cfg_key or param_name
         if key in cli_cfg and cli_cfg[key] is not None:
             return cli_cfg[key]
+        return current_val
+
+    def _pick_engine(param_name: str, section: str, key: str, current_val: Any) -> Any:
+        if _from_cli(param_name):
+            return current_val
+        sec_data = engine_cfg.get(section)
+        if isinstance(sec_data, dict) and key in sec_data and sec_data[key] is not None:
+            return sec_data[key]
         return current_val
 
     via_from_cli = _from_cli("via")
@@ -1610,7 +1619,7 @@ def pipeline_run(
     except ValueError as exc:
         raise click.UsageError(str(exc), ctx=ctx) from exc
 
-    target_lang = _pick("target_lang", target_lang)
+    target_lang = str(_pick_engine("target_lang", "translator", "target_lang", target_lang))
     prompt_file = _pick("prompt_file", prompt_file)
     batch_regions = int(_pick("batch_regions", batch_regions))
     preset = str(_pick("preset", preset))
@@ -1627,22 +1636,22 @@ def pipeline_run(
     batch_pages = int(_pick("batch_pages", batch_pages))
     skip_on_refusal = bool(_pick("skip_on_refusal", skip_on_refusal))
     prompt_refresh_every = int(_pick("prompt_refresh_every", prompt_refresh_every))
-    semantic_linebreak = _pick("semantic_linebreak", semantic_linebreak)
+    semantic_linebreak = _pick_engine("semantic_linebreak", "render", "semantic_linebreak", semantic_linebreak)
     multimodal = bool(_pick("multimodal", multimodal))
     multimodal_max_size = int(_pick("multimodal_max_size", multimodal_max_size))
     delete_old_chat = bool(_pick("delete_old_chat", delete_old_chat))
     glossary_file = _pick("glossary_file", glossary_file, "glossary")
-    extract_glossary = _pick("extract_glossary", extract_glossary)
+    extract_glossary = _pick_engine("extract_glossary", "translator", "extract_glossary", extract_glossary)
     save_glossary = bool(_pick("save_glossary", save_glossary))
     save_glossary_name = _pick("save_glossary_name", save_glossary_name)
     timeout_sec = int(_pick("timeout_sec", timeout_sec))
     gemlatch_timeout_sec = int(_pick("gemlatch_timeout_sec", gemlatch_timeout_sec))
     daemon_idle_timeout = int(_pick("daemon_idle_timeout", daemon_idle_timeout))
-    context_size = _pick("context_size", context_size)
+    context_size = _pick_engine("context_size", "cli", "context_size", context_size)
     api_provider = _pick("api_provider", api_provider)
     api_model = _pick("api_model", api_model)
     api_base = _pick("api_base", api_base)
-    overwrite = bool(_pick("overwrite", overwrite))
+    overwrite = bool(_pick_engine("overwrite", "cli", "overwrite", overwrite))
 
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot(f"pipeline_run:{effective_via}")
