@@ -359,6 +359,89 @@ def _check_gemlatch(cli_cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
 
+def _resolve_config_file_path(raw_path: str, root: Optional[Path]) -> Path:
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute() or root is None:
+        return candidate
+    return root / candidate
+
+
+def _check_active_config_deps(root: Optional[Path], cli_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Validate dependencies and file paths referenced by the active config/config.json."""
+    from cli_anything.manga_translator.core.engine_params import load_engine_config
+
+    engine_cfg = load_engine_config(repo_root=root)
+    errors: list[str] = []
+    warnings: list[str] = []
+    hints: list[str] = []
+    details: dict[str, Any] = {}
+
+    detector_name = str((engine_cfg.get("detector") or {}).get("detector") or "default")
+    details["detector"] = detector_name
+    if detector_name == "koharu_layout_highres":
+        missing_pkgs = [
+            pkg
+            for pkg in ("rfdetr", "deprecate", "supervision", "defusedxml")
+            if importlib.util.find_spec(pkg) is None
+        ]
+        details["rfdetr_missing"] = missing_pkgs
+        if missing_pkgs:
+            errors.append(f"detector='koharu_layout_highres' missing module(s): {', '.join(missing_pkgs)}")
+            hints.append(
+                'Install with: pip install "rfdetr==1.7.0" "defusedxml==0.7.1" "pyDeprecate==0.7.0" "supervision==0.28.0" '
+                "OR switch detector.detector to 'default'."
+            )
+
+    prompt_checks: list[tuple[str, Any]] = [
+        ("agent_cli.prompt_file", cli_cfg.get("prompt_file")),
+        ("translator.high_quality_prompt_path", (engine_cfg.get("translator") or {}).get("high_quality_prompt_path")),
+    ]
+    missing_prompts: list[str] = []
+    for key_name, raw_val in prompt_checks:
+        text = str(raw_val or "").strip()
+        if not text:
+            continue
+        resolved = _resolve_config_file_path(text, root)
+        if not resolved.is_file():
+            missing_prompts.append(f"{key_name}={text}")
+            errors.append(f"Missing prompt file for {key_name}: {resolved}")
+            hints.append(f"Set {key_name} to null (default system_prompt_hq.yaml) or copy the file to {resolved}.")
+    details["missing_prompts"] = missing_prompts
+
+    tr_cfg = engine_cfg.get("translator") or {}
+    if tr_cfg.get("convert_to_traditional") and tr_cfg.get("convert_to_simplified"):
+        errors.append("translator.convert_to_traditional and convert_to_simplified cannot both be true")
+        hints.append("Disable one of them in config/config.json or `manga-translator-cli config ui`.")
+
+    font_family = str((engine_cfg.get("render") or {}).get("font_family") or "").strip()
+    details["font_family"] = font_family or None
+    if root is not None and not font_family:
+        warnings.append("render.font_family is empty (will fall back to default/system font)")
+
+    if errors:
+        return _make_check(
+            "config_deps",
+            "error",
+            "; ".join(errors),
+            details=details,
+            fix_hint=" | ".join(dict.fromkeys(hints)),
+        )
+    if warnings:
+        return _make_check(
+            "config_deps",
+            "warn",
+            "; ".join(warnings),
+            details=details,
+            fix_hint="Set render.font_family in config/config.json or `manga-translator-cli config ui`.",
+        )
+    return _make_check(
+        "config_deps",
+        "ok",
+        f"Active config dependencies OK (detector={detector_name}, font={font_family or 'default'})",
+        details=details,
+    )
+
+
 def run_doctor(
     *,
     repo_root: Optional[Path] = None,
@@ -374,6 +457,7 @@ def run_doctor(
     checks.append(_check_torch_cuda())
     cfg_check, cli_cfg = _check_configs(resolved_root)
     checks.append(cfg_check)
+    checks.append(_check_active_config_deps(resolved_root, cli_cfg))
     checks.append(_check_models(resolved_root))
     if check_api:
         checks.append(_check_api(resolved_root))

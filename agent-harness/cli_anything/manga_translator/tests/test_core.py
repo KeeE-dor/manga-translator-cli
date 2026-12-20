@@ -3299,4 +3299,62 @@ def test_config_ui_schema_save_and_export(tmp_path: Path) -> None:
     assert '"detection_size": 1536' in html_text
 
 
+def test_doctor_active_config_deps_checks(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.doctor import _check_active_config_deps
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    cfg_path = fake_repo / "config" / "config.json"
+
+    # Missing prompt file + mutually exclusive trad/simp flags must report error
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "detector": {"detector": "default"},
+                "translator": {
+                    "high_quality_prompt_path": "dict/missing_prompt.yaml",
+                    "convert_to_traditional": True,
+                    "convert_to_simplified": True,
+                },
+                "render": {"font_family": "FZHei-B01"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_err = _check_active_config_deps(fake_repo, {"prompt_file": None})
+    assert res_err["status"] == "error"
+    assert "missing_prompt.yaml" in res_err["summary"]
+    assert "convert_to_traditional" in res_err["summary"]
+
+    # koharu_layout_highres with missing rfdetr must report error with install hint
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "detector": {"detector": "koharu_layout_highres"},
+                "render": {"font_family": "FZHei-B01"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None if name == "rfdetr" else object())
+    res_rfdetr = _check_active_config_deps(fake_repo, {"prompt_file": None})
+    assert res_rfdetr["status"] == "error"
+    assert "rfdetr" in res_rfdetr["summary"]
+    assert "rfdetr==1.7.0" in res_rfdetr["fix_hint"]
+
+    # Valid config passes cleanly
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "detector": {"detector": "default"},
+                "render": {"font_family": "FZHei-B01"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = _check_active_config_deps(fake_repo, {"prompt_file": None})
+    assert res_ok["status"] == "ok"
+
+
+
 

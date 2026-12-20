@@ -5,7 +5,7 @@
 .DESCRIPTION
     Sets up a Python 3.12 Conda environment (or .venv fallback), installs PyTorch
     (CUDA or CPU) and project dependencies, installs manga-translator-cli in
-    editable mode, initializes config/cli_config.json, and runs `doctor`.
+    editable mode, initializes config/config.json, and runs `doctor`.
 
 .PARAMETER EnvName
     Conda environment name (default: manga-env).
