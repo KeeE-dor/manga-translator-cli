@@ -1066,7 +1066,10 @@ def translate_via_api(
                 if pages_list and pages_list[0].get("image_path")
                 else (project.get("name") or "auto_glossary")
             )
-            saved_glossary_path = str(session_glossary.save_to(str(default_name), repo_root=effective_root))
+            try:
+                saved_glossary_path = str(session_glossary.save_to(str(default_name), repo_root=effective_root))
+            except Exception:
+                saved_glossary_path = ""
         session_glossary.clear()
 
     full_missing = find_missing_entries(

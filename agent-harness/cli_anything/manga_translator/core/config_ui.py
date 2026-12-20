@@ -24,6 +24,7 @@ from cli_anything.manga_translator.core.engine_params import (
     reset_engine_config,
     save_engine_config,
 )
+from cli_anything.manga_translator.core.export import EXPORT_PRESETS
 from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
 SECTION_LABELS: dict[str, tuple[str, str]] = {
@@ -154,7 +155,7 @@ QUICK_KEYS: tuple[str, ...] = (
 
 CLI_CHOICES: dict[str, list[str]] = {
     "via": ["agent", "gemlatch", "api"],
-    "preset": ["chinese_png", "chinese_jpg", "chinese_webp"],
+    "preset": list(EXPORT_PRESETS.keys()),
 }
 
 

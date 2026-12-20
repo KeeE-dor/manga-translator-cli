@@ -3281,6 +3281,10 @@ def test_config_ui_schema_save_and_export(tmp_path: Path) -> None:
     assert any(s["id"] == "quick" for s in schema["sections"])
     assert any(p["name"] == "agent_cli.via" for p in schema["params"])
     assert any(p["name"] == "ocr.ocr" for p in schema["params"])
+    from cli_anything.manga_translator.core.export import EXPORT_PRESETS
+
+    preset_param = next(p for p in schema["params"] if p["name"] == "agent_cli.preset")
+    assert preset_param["choices"] == list(EXPORT_PRESETS.keys())
 
     payload = dict(schema["config"])
     payload["detector"] = dict(payload["detector"], detection_size=1536)
