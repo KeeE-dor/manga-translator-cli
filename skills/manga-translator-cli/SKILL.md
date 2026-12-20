@@ -114,6 +114,7 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 ## Safety Rules
 
 - Never create `agent-harness/cli_anything/__init__.py` (PEP 420 namespace package).
+- Do not split a chapter into temporary subdirectories to call `pipeline run` in chunks; always pass the entire chapter directory in a single `pipeline run` call so internal batching (`--batch-pages`), the session glossary, and the Gemini Web chat are reused across the whole chapter and cleaned up only once at the end.
 - Do not run `pipeline run --help` just to look up engine parameters (it outputs 200+ lines); use `manga-translator-cli --json config list-params --section <detector|ocr|inpainter|render|translator|upscale|colorizer|cli|root>` instead to save context tokens.
 - Do not pass `--keep-original-txt` before rendering unless debugging.
 - Pass `--dry-run` when validating `config set`, `config engine-set`, or `text apply` without touching disk.
