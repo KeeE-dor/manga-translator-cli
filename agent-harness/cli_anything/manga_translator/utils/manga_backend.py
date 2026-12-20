@@ -136,21 +136,11 @@ def _emit_json(payload: dict) -> None:
 def main() -> None:
     _configure_stderr_logging()
     repo_root = Path(sys.argv[1]).resolve()
-    for candidate in (str(repo_root), str(repo_root / "desktop_qt_ui")):
-        if candidate not in sys.path:
-            sys.path.insert(0, candidate)
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
 
     enhancements_mod = None
     prev_chinese_enabled = None
-    try:
-        from local_plugins import custom_enhancements as enhancements_mod  # type: ignore
-
-        if hasattr(enhancements_mod, "install_import_hook"):
-            enhancements_mod.install_import_hook()
-        if hasattr(enhancements_mod, "is_save_to_chinese_dir_enabled"):
-            prev_chinese_enabled = bool(enhancements_mod.is_save_to_chinese_dir_enabled())
-    except Exception:
-        enhancements_mod = None
 
     from manga_translator.manga_translator import MangaTranslator
     from manga_translator.utils import Context, load_image, open_pil_image
@@ -497,7 +487,7 @@ class PersistentBackendWorker:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        python_path_entries = [str(self.repo_root), str(self.repo_root / "desktop_qt_ui")]
+        python_path_entries = [str(self.repo_root)]
         if env.get("PYTHONPATH"):
             python_path_entries.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(python_path_entries)
@@ -798,23 +788,12 @@ async def _run_stage(payload: dict) -> dict:
     logger = logging.getLogger("cli_anything.backend")
     logger.info("Starting backend stage=%s images=%d", stage, len(image_paths))
 
-    for candidate in (str(repo_root), str(repo_root / "desktop_qt_ui")):
-        if candidate not in sys.path:
-            sys.path.insert(0, candidate)
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
 
     enhancements_mod = None
     prev_chinese_enabled = None
     chinese_state_changed = False
-    try:
-        from local_plugins import custom_enhancements as enhancements_mod  # type: ignore
-
-        if hasattr(enhancements_mod, "install_import_hook"):
-            enhancements_mod.install_import_hook()
-        if hasattr(enhancements_mod, "is_save_to_chinese_dir_enabled"):
-            prev_chinese_enabled = bool(enhancements_mod.is_save_to_chinese_dir_enabled())
-    except Exception as exc:
-        logger.debug("custom_enhancements unavailable: %s", exc)
-        enhancements_mod = None
 
     effective_chinese = save_to_chinese_dir
     if output_dir and save_to_chinese_dir is None:
@@ -1412,7 +1391,7 @@ def run_backend_stage(
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        python_path_entries = [str(repo_root), str(repo_root / "desktop_qt_ui")]
+        python_path_entries = [str(repo_root)]
         if env.get("PYTHONPATH"):
             python_path_entries.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(python_path_entries)

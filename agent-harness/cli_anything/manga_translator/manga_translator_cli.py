@@ -42,6 +42,15 @@ from cli_anything.manga_translator.core.doctor import (
     format_doctor_report,
     run_doctor,
 )
+from cli_anything.manga_translator.core.engine_params import (
+    SECTIONS as ENGINE_PARAM_SECTIONS,
+    add_engine_param_options,
+    extract_engine_overrides,
+    list_engine_params,
+    load_engine_config,
+    reset_engine_config,
+    set_engine_param,
+)
 from cli_anything.manga_translator.core.gemlatch_translator import (
     GemlatchError,
     check_gemlatch_health,
@@ -526,6 +535,74 @@ def config_cli_reset(state: _CliState) -> None:
     _emit(state, {"ok": True, "config_path": str(user_path), "config": base}, f"Reset CLI config at {user_path}")
 
 
+@config.command("list-params")
+@click.option(
+    "--section",
+    type=click.Choice(list(ENGINE_PARAM_SECTIONS) + ["root"]),
+    default=None,
+    help="Filter engine parameters by Config section.",
+)
+@_PASS_STATE
+@_handle_errors
+def config_list_params(state: _CliState, section: Optional[str]) -> None:
+    """List all MTU engine parameters (detector, ocr, inpainter, render, translator, etc.)."""
+    params = list_engine_params(section=section)
+    if state.json_mode:
+        _emit(state, {"ok": True, "section": section or "all", "count": len(params), "params": params})
+    else:
+        rows = [
+            [
+                p["name"],
+                p["type"],
+                str(p["current_value"]),
+                ", ".join(p["choices"]) if p["choices"] else "",
+            ]
+            for p in params
+        ]
+        state.skin.table(["Parameter", "Type", "Current", "Choices"], rows)
+
+
+@config.command("engine-show")
+@_PASS_STATE
+@_handle_errors
+def config_engine_show(state: _CliState) -> None:
+    """Display persistent engine parameters from ``config/config.json``."""
+    cfg = load_engine_config()
+    if state.json_mode:
+        _emit(state, {"ok": True, "engine_config": cfg})
+    else:
+        click.echo(json.dumps(cfg, ensure_ascii=False, indent=2))
+
+
+@config.command("engine-set")
+@click.argument("key")
+@click.argument("value")
+@_PASS_STATE
+@_handle_errors
+def config_engine_set(state: _CliState, key: str, value: str) -> None:
+    """Persist an engine parameter (e.g. ``detector.detector koharu_layout_highres``) to ``config/config.json``."""
+    if state.dry_run:
+        from cli_anything.manga_translator.core.engine_params import build_engine_overrides, validate_engine_overrides
+
+        validated = validate_engine_overrides(build_engine_overrides({}, [f"{key}={value}"]))
+        _emit(state, {"ok": True, "key": key, "override": validated, "dry_run": True}, f"[dry-run] Would set {key}={value}")
+        return
+    updated = set_engine_param(key, value)
+    _emit(state, {"ok": True, "key": key, "value": value, "engine_config": updated}, f"Updated engine config {key}={value}")
+
+
+@config.command("engine-reset")
+@_PASS_STATE
+@_handle_errors
+def config_engine_reset(state: _CliState) -> None:
+    """Reset ``config/config.json`` back to ``config/config-example.json`` defaults."""
+    if state.dry_run:
+        _emit(state, {"ok": True, "dry_run": True}, "[dry-run] Would reset engine config")
+        return
+    saved = reset_engine_config()
+    _emit(state, {"ok": True, "config_path": str(saved)}, f"Reset engine config at {saved}")
+
+
 # ---------------------------------------------------------------------------
 # extract group
 # ---------------------------------------------------------------------------
@@ -540,6 +617,7 @@ def extract() -> None:
 @click.option("--pages", "pages_spec", default=None, help="Page subset expression (e.g. 0,2-4).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
+@add_engine_param_options
 @_PASS_STATE
 @_handle_errors
 def extract_run(
@@ -548,11 +626,19 @@ def extract_run(
     pages_spec: Optional[str],
     overwrite: bool,
     timeout_sec: int,
+    **engine_kwargs: Any,
 ) -> None:
     """Execute ``template+save_text`` extraction subprocess."""
+    engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("extract_run")
-    res = run_extract(proj, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+    res = run_extract(
+        proj,
+        pages_spec=pages_spec,
+        config_overrides=engine_overrides or None,
+        overwrite=overwrite,
+        timeout_sec=timeout_sec,
+    )
     _emit(state, res, f"Extract ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res['log_file']}")
 
 
@@ -1294,6 +1380,7 @@ def render_presets(state: _CliState) -> None:
 @click.option("--pages", "pages_spec", default=None)
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
+@add_engine_param_options
 @_PASS_STATE
 @_handle_errors
 def render_inpaint(
@@ -1302,11 +1389,19 @@ def render_inpaint(
     pages_spec: Optional[str],
     overwrite: bool,
     timeout_sec: int,
+    **engine_kwargs: Any,
 ) -> None:
     """Erase text using existing ``mask_raw`` fast path (or full ``inpaint_only``)."""
+    engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("render_inpaint")
-    res = run_inpaint(proj, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+    res = run_inpaint(
+        proj,
+        pages_spec=pages_spec,
+        config_overrides=engine_overrides or None,
+        overwrite=overwrite,
+        timeout_sec=timeout_sec,
+    )
     _emit(state, res, f"Inpaint ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res['log_file']}")
 
 
@@ -1318,6 +1413,7 @@ def render_inpaint(
 @click.option("--pages", "pages_spec", default=None)
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
+@add_engine_param_options
 @_PASS_STATE
 @_handle_errors
 def render_run(
@@ -1329,8 +1425,10 @@ def render_run(
     pages_spec: Optional[str],
     overwrite: bool,
     timeout_sec: int,
+    **engine_kwargs: Any,
 ) -> None:
     """Render translated pages via ``MangaTranslator`` ``load_text`` mode."""
+    engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("render_run")
     res = render_pages(
@@ -1339,6 +1437,7 @@ def render_run(
         output_dir=output_dir,
         output_format=output_format,
         pages_spec=pages_spec,
+        config_overrides=engine_overrides or None,
         overwrite=overwrite,
         timeout_sec=timeout_sec,
     )
@@ -1394,6 +1493,7 @@ def pipeline() -> None:
 @click.option("--daemon-idle-timeout", type=int, default=600, show_default=True, help="Idle seconds before Agent GPU daemon auto-shuts down (0 = disable).")
 @click.option("--context-size", type=int, default=None, help="Previous translated pages to include as context (defaults to config.json cli.context_size).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
+@add_engine_param_options
 @_PASS_STATE
 @_handle_errors
 def pipeline_run(
@@ -1437,8 +1537,10 @@ def pipeline_run(
     daemon_idle_timeout: int,
     context_size: Optional[int],
     overwrite: bool,
+    **engine_kwargs: Any,
 ) -> None:
     """Execute the full automated manga translation workflow."""
+    engine_overrides = extract_engine_overrides(engine_kwargs)
     ctx = click.get_current_context()
     cli_cfg = load_cli_config()
 
@@ -1547,6 +1649,7 @@ def pipeline_run(
         api_model=api_model,
         api_base=api_base,
         overwrite=overwrite,
+        config_overrides=engine_overrides or None,
     )
     stages_keys = list((res.get("stages") or {}).keys())
     extra = f"status={res['status']}" if "status" in res else f"stages={stages_keys}"

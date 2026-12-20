@@ -2914,42 +2914,135 @@ def test_persistent_worker_respawns_after_timeout(monkeypatch) -> None:
     assert res2["ok"] is True
 
 
-def test_desktop_plugin_safe_float_style_patch_and_refcounted_glossary_sessions() -> None:
-    import importlib.util
+def test_standalone_decoupling_no_desktop_or_server_dirs() -> None:
+    repo_root = Path(__file__).resolve().parents[4]
+    assert not (repo_root / "desktop_qt_ui").exists()
+    assert not (repo_root / "manga_translator" / "server").exists()
+    assert not (repo_root / "manga_translator" / "mode").exists()
+    assert not (repo_root / "local_plugins").exists()
 
-    plugin_path = Path(__file__).resolve().parents[4] / "local_plugins" / "custom_enhancements.py"
-    spec = importlib.util.spec_from_file_location("_test_custom_enhancements", plugin_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import manga_translator.config as mt_cfg
 
-    # Malformed numeric clipboard strings must not crash with ValueError
-    patch_dict = mod._build_copied_style_patch(
-        None,
-        {
-            "font_family": "SimHei",
-            "font_color": "#ffffff",
-            "stroke_color": "#000000",
-            "stroke_width": "",
-            "line_spacing": "bad",
-            "letter_spacing": None,
-        },
+    cfg = mt_cfg.Config()
+    assert cfg.detector.detector.value == "default"
+    assert cfg.inpainter.inpainter.value == "lama_large"
+
+
+def test_engine_params_parsing_validation_and_persistence(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.engine_params import (
+        build_engine_overrides,
+        list_engine_params,
+        load_engine_config,
+        parse_set_override,
+        reset_engine_config,
+        set_engine_param,
+        validate_engine_overrides,
     )
-    assert patch_dict["stroke_width"] == 0.07
-    assert patch_dict["line_spacing"] == 1.0
-    assert patch_dict["letter_spacing"] == 1.0
 
-    # Overlapping glossary sessions must preserve terms until depth reaches 0
-    mod.begin_glossary_session(source_hint="outer", glossary_path_override="")
-    try:
-        mod.merge_session_glossary_terms([{"category": "Person", "original": "太郎", "translation": "太郎"}])
-        mod.begin_glossary_session(source_hint="inner", glossary_path_override="")
-        mod.end_glossary_session(source_hint="inner", save_override=False)
-        snap = mod.get_session_glossary_snapshot()
-        assert len(snap.get("Person") or []) == 1
-    finally:
-        mod.end_glossary_session(source_hint="outer", save_override=False)
-    assert len(mod.get_session_glossary_snapshot().get("Person") or []) == 0
+    k, v = parse_set_override("detector.detector=koharu_layout_highres")
+    assert (k, v) == ("detector.detector", "koharu_layout_highres")
+
+    k2, v2 = parse_set_override("mask_dilation_offset=32")
+    assert (k2, v2) == ("mask_dilation_offset", 32)
+
+    raw = build_engine_overrides(
+        {"ocr.ocr": "hayai_ocr", "render.font_size_offset": 3, "render.rtl": False},
+        ["inpainter.inpainter=lama_mpe", "kernel_size=5"],
+    )
+    validated = validate_engine_overrides(raw)
+    assert validated["ocr"]["ocr"] == "hayai_ocr"
+    assert validated["render"]["font_size_offset"] == 3
+    assert validated["render"]["rtl"] is False
+    assert validated["inpainter"]["inpainter"] == "lama_mpe"
+    assert validated["kernel_size"] == 5
+
+    with pytest.raises(ValueError):
+        validate_engine_overrides({"detector": {"detector": "nonexistent_detector"}})
+
+    with pytest.raises(ValueError):
+        validate_engine_overrides({"unknown_section": {"foo": 1}})
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    updated = set_engine_param("detector.detection_size", "1536", repo_root=fake_repo)
+    assert updated["detector"]["detection_size"] == 1536
+    reloaded = load_engine_config(repo_root=fake_repo)
+    assert reloaded["detector"]["detection_size"] == 1536
+
+    params = list_engine_params(section="detector", repo_root=fake_repo)
+    names = {p["name"] for p in params}
+    assert "detector.detector" in names
+    assert "detector.detection_size" in names
+    det_row = next(p for p in params if p["name"] == "detector.detection_size")
+    assert det_row["current_value"] == 1536
+
+    reset_engine_config(repo_root=fake_repo)
+    assert load_engine_config(repo_root=fake_repo)["detector"]["detection_size"] == 2048
+
+
+def test_cli_engine_param_commands_and_pipeline_flag_forwarding(tmp_path: Path, monkeypatch) -> None:
+    from click.testing import CliRunner
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.core.engine_params.find_repo_root",
+        lambda: fake_repo,
+    )
+
+    runner = CliRunner()
+    res_list = runner.invoke(cli_mod.cli, ["--json", "config", "list-params", "--section", "inpainter"])
+    assert res_list.exit_code == 0, res_list.output
+    data = json.loads(res_list.output)
+    assert data["ok"] is True
+    assert any(p["name"] == "inpainter.inpainter" for p in data["params"])
+
+    res_set = runner.invoke(cli_mod.cli, ["--json", "config", "engine-set", "inpainter.inpainting_size", "1024"])
+    assert res_set.exit_code == 0, res_set.output
+    assert json.loads(res_set.output)["engine_config"]["inpainter"]["inpainting_size"] == 1024
+
+    res_show = runner.invoke(cli_mod.cli, ["--json", "config", "engine-show"])
+    assert res_show.exit_code == 0, res_show.output
+    assert json.loads(res_show.output)["engine_config"]["inpainter"]["inpainting_size"] == 1024
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_pipeline(proj, **kwargs):
+        captured["kwargs"] = kwargs
+        return {"ok": True, "via": kwargs.get("via"), "stages": {}}
+
+    img = tmp_path / "001.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(cli_mod, "run_pipeline", fake_run_pipeline)
+
+    res_pipe = runner.invoke(
+        cli_mod.cli,
+        [
+            "--json",
+            "pipeline",
+            "run",
+            str(img),
+            "--via",
+            "agent",
+            "--detector",
+            "ctd",
+            "--ocr",
+            "hayai_ocr",
+            "--inpainter",
+            "lama_mpe",
+            "--font-size-offset",
+            "2",
+            "--set",
+            "detector.yolo_obb_conf=0.35",
+        ],
+    )
+    assert res_pipe.exit_code == 0, res_pipe.output
+    co = captured["kwargs"]["config_overrides"]
+    assert co["detector"]["detector"] == "ctd"
+    assert co["detector"]["yolo_obb_conf"] == 0.35
+    assert co["ocr"]["ocr"] == "hayai_ocr"
+    assert co["inpainter"]["inpainter"] == "lama_mpe"
+    assert co["render"]["font_size_offset"] == 2
 
 
 def test_panel_aware_reading_order_and_detection(tmp_path: Path) -> None:

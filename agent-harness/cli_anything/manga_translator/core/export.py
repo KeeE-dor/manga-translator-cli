@@ -308,6 +308,7 @@ def run_concurrent_pipeline(
     worker_factory: Any = None,
     invoke_gemlatch_fn: Any = None,
     context_size: Optional[int] = None,
+    config_overrides: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run page-level concurrent Extract <-> Translate <-> Render pipeline."""
     norm_via = str(via or "gemlatch").strip().lower()
@@ -323,11 +324,15 @@ def run_concurrent_pipeline(
             resolve_api_runtime_settings,
         )
 
+        merged_api_overrides = deep_merge_dict(
+            project.get("config_overrides") if isinstance(project.get("config_overrides"), dict) else {},
+            config_overrides or {},
+        )
         api_settings = resolve_api_runtime_settings(
             provider=api_provider,
             model=api_model,
             base_url=api_base,
-            config_overrides=project.get("config_overrides") if isinstance(project.get("config_overrides"), dict) else None,
+            config_overrides=merged_api_overrides or None,
         )
         if api_call_fn is None and not api_settings.candidates:
             raise ApiTranslateError(
@@ -391,7 +396,7 @@ def run_concurrent_pipeline(
     pages = project.get("pages") or []
     selected_indices = parse_pages_spec(pages_spec, len(pages))
     total_pages = len(selected_indices)
-    merged_cfg = deep_merge_dict(project.get("config_overrides") or {}, {})
+    merged_cfg = deep_merge_dict(project.get("config_overrides") or {}, config_overrides or {})
 
     repo_root: Optional[Path] = None
     try:
@@ -1437,6 +1442,7 @@ def run_pipeline(
     api_model: Optional[str] = None,
     api_base: Optional[str] = None,
     context_size: Optional[int] = None,
+    config_overrides: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
@@ -1445,11 +1451,19 @@ def run_pipeline(
             f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, agent, api, cmd, or builtin."
         )
 
+    effective_project = project
+    if config_overrides:
+        effective_project = dict(project)
+        effective_project["config_overrides"] = deep_merge_dict(
+            project.get("config_overrides") or {},
+            config_overrides,
+        )
+
     if mode == "agent":
         from cli_anything.manga_translator.core.agent_translator import start_agent_session
 
         return start_agent_session(
-            project,
+            effective_project,
             target_lang=target_lang,
             prompt_file=prompt_file,
             batch_pages=batch_pages,
@@ -1474,7 +1488,7 @@ def run_pipeline(
 
     if mode in {"gemlatch", "api"} and concurrent:
         return run_concurrent_pipeline(
-            project,
+            effective_project,
             target_lang=target_lang,
             prompt_file=prompt_file,
             batch_regions=batch_regions,
@@ -1509,17 +1523,18 @@ def run_pipeline(
             api_model=api_model,
             api_base=api_base,
             context_size=context_size,
+            config_overrides=config_overrides,
         )
 
     summary: dict[str, Any] = {"ok": True, "via": mode, "stages": {}}
 
     if mode == "builtin":
-        indices, image_paths = _select_image_paths(project, pages_spec)
+        indices, image_paths = _select_image_paths(effective_project, pages_spec)
         if no_render:
-            ext_res = run_extract(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+            ext_res = run_extract(effective_project, pages_spec=pages_spec, config_overrides=config_overrides, overwrite=overwrite, timeout_sec=timeout_sec)
             summary["stages"]["extract"] = ext_res
             if inpaint:
-                inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+                inp_res = run_inpaint(effective_project, pages_spec=pages_spec, config_overrides=config_overrides, overwrite=overwrite, timeout_sec=timeout_sec)
                 summary["stages"]["inpaint"] = inp_res
                 summary["ok"] = bool(ext_res.get("ok")) and bool(inp_res.get("ok"))
             else:

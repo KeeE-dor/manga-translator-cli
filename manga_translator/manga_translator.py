@@ -1067,7 +1067,11 @@ class MangaTranslator:
         skipped_count: int = 0,
     ) -> List[Context]:
         """Export original or translated text without touching the project JSON."""
-        from desktop_qt_ui.services import workflow_service
+        try:
+            from desktop_qt_ui.services import workflow_service
+        except ImportError:
+            logger.warning("desktop_qt_ui unavailable; skipping local JSON text export.")
+            return []
 
         generator = (
             workflow_service.generate_translated_text
@@ -1183,7 +1187,11 @@ class MangaTranslator:
         try:
             json_path = find_json_path(image_name)
             if json_path and os.path.exists(json_path):
-                from desktop_qt_ui.services import workflow_service
+                try:
+                    from desktop_qt_ui.services import workflow_service
+                except ImportError:
+                    logger.debug("desktop_qt_ui unavailable; skipping template export for %s", os.path.basename(image_name))
+                    return
                 template_path = workflow_service.get_template_path_from_config()
                 if template_path and os.path.exists(template_path):
                     export_result = getattr(workflow_service, generator_name)(json_path, template_path)
@@ -1393,9 +1401,13 @@ class MangaTranslator:
                         continue
                     
                     # 执行TXT到JSON的导入
-                    from desktop_qt_ui.services.workflow_service import (
-                        safe_update_large_json_from_text,
-                    )
+                    try:
+                        from desktop_qt_ui.services.workflow_service import (
+                            safe_update_large_json_from_text,
+                        )
+                    except ImportError:
+                        logger.debug("desktop_qt_ui unavailable; skipping TXT to JSON import.")
+                        continue
                     result = safe_update_large_json_from_text(txt_path, json_path, template_path)
                     
                     if not result.startswith("错误"):
