@@ -44,8 +44,14 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --via agent --inpaint -
 manga-translator-cli --json translate check-gemlatch --port 3006
 manga-translator-cli --json pipeline run "D:\manga\ch01" --via gemlatch --inpaint --preset chinese_png
 
+# 2b. 直连浏览器 CDP（无需启动 GemLatch 网关，支持 gemini/deepseek/chatgpt/claude/aistudio/qwen）
+manga-translator-cli --json translate check-cdp --cdp-port 9333 --cdp-site auto
+manga-translator-cli --json pipeline run "D:\manga\ch01" --via cdp --cdp-site gemini --inpaint --preset chinese_png
+# 如需连接远程 CDP 调试端点（默认拒绝），需显式设置环境变量 MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1 并传入 --cdp-url
+# 如需自定义站点 DOM 选择器，可复制 config/cdp_selectors.example.json 为 config/cdp_selectors.json
+
 # 3. 切换默认翻译通道（config/config.json -> agent_cli）
-manga-translator-cli --json config cli-set via agent     # 或 gemlatch / api
+manga-translator-cli --json config cli-set via agent     # 或 gemlatch / cdp / api
 
 # 4. 查看与修改全部引擎参数（无需打开桌面端）
 manga-translator-cli config list-params --section detector

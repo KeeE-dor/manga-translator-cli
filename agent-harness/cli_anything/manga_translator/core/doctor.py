@@ -547,6 +547,15 @@ def _check_cdp(cli_cfg: dict[str, Any]) -> dict[str, Any]:
             f"CDP reachable ({health.get('url')}, sites={site_text})",
             details=health,
         )
+    err_code = str(health.get("error") or "cdp_unreachable")
+    if err_code == "cdp_remote_forbidden":
+        return _make_check(
+            "cdp",
+            "warn",
+            f"CDP endpoint forbidden ({health.get('url')}): {health.get('detail') or err_code}",
+            details=health,
+            fix_hint="Use a loopback CDP URL or set MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1 to allow remote CDP.",
+        )
     return _make_check(
         "cdp",
         "warn",

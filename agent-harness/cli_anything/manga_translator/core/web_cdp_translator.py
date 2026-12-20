@@ -311,9 +311,24 @@ def check_cdp_health(
     timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
     """Check whether a Chromium CDP endpoint is reachable and return detected sites."""
-    endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
     norm_site = str(site or "auto").strip().lower()
     ws_installed = importlib.util.find_spec("websockets") is not None
+    try:
+        endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
+    except WebCdpError as exc:
+        return {
+            "ok": False,
+            "url": str(cdp_url or f"http://127.0.0.1:{int(cdp_port)}"),
+            "cdp_port": int(cdp_port),
+            "site": norm_site,
+            "error": exc.error,
+            "exit_code": exc.exit_code,
+            "detail": str(exc),
+            "total_tabs": 0,
+            "detected_sites": [],
+            "matched_tabs": [],
+            "websockets_installed": ws_installed,
+        }
     version_url = f"{endpoint}/json/version"
     try:
         info = _fetch_cdp_json(version_url, timeout_sec=timeout_sec)
@@ -510,6 +525,9 @@ async def _run_cdp_interaction(
     delete_old_chat_ok: Optional[bool] = None
     attachment_verified: Optional[bool] = None
     prompt_truncated = False
+    prompt_expected_len: Optional[int] = None
+    prompt_inserted_len: Optional[int] = None
+    expect_end_marker = "<<<TRANSLATIONS_END>>>" in task_text
 
     ws_error_types: tuple[type[BaseException], ...] = (OSError, ConnectionError)
     ws_exc_mod = getattr(websockets, "exceptions", None)
@@ -732,6 +750,8 @@ async def _run_cdp_interaction(
                 actual_len = await cdp.eval_js(read_len_js)
                 if isinstance(actual_len, (int, float)) and 0 <= actual_len < len(task_text) * 0.9:
                     prompt_truncated = True
+                    prompt_expected_len = len(task_text)
+                    prompt_inserted_len = int(actual_len)
 
             # Click send button, fallback to pressing Enter
             send_js = f"""
@@ -799,15 +819,23 @@ async def _run_cdp_interaction(
 
                 if has_new and cur_text and not is_placeholder:
                     saw_new = True
+                    has_start = "<<<TRANSLATIONS_START>>>" in cur_text
+                    has_end = "<<<TRANSLATIONS_END>>>" in cur_text
                     if generating:
                         last_seen_text = cur_text
                         stable_ticks = 0
                     elif cur_text.count("```") % 2 == 1:
                         last_seen_text = cur_text
                         stable_ticks = 0
+                    elif expect_end_marker and not has_end:
+                        last_seen_text = cur_text
+                        stable_ticks = 0
                     elif cur_text == last_seen_text:
                         stable_ticks += 1
-                        required_stable = 3 if saw_generating else 5
+                        if expect_end_marker and has_start and has_end:
+                            required_stable = 2
+                        else:
+                            required_stable = 3 if saw_generating else 5
                         if stable_ticks >= required_stable:
                             final_text = cur_text
                             break
@@ -847,6 +875,10 @@ async def _run_cdp_interaction(
             }
             if prompt_truncated:
                 result["prompt_truncated"] = True
+                if prompt_expected_len is not None:
+                    result["prompt_expected_len"] = prompt_expected_len
+                if prompt_inserted_len is not None:
+                    result["prompt_inserted_len"] = prompt_inserted_len
             return result
     except WebCdpError:
         raise

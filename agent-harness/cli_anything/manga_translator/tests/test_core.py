@@ -4216,6 +4216,183 @@ def test_cdp_review_fixes_unit(tmp_path: Path, monkeypatch) -> None:
     assert serial_res["stages"]["translate_cdp"]["concurrent"] is False
 
 
+def test_cdp_review_fixes(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify remote CDP error handling, sentinel completion, serial reuse, and reply meta."""
+    import asyncio
+    import sys
+    import types
+    from click.testing import CliRunner
+    from cli_anything.manga_translator import manga_translator_cli as cli_mod
+    from cli_anything.manga_translator.core import doctor as doctor_mod
+    from cli_anything.manga_translator.core import export as export_mod
+    from cli_anything.manga_translator.core import gemlatch_translator as gl_mod
+    from cli_anything.manga_translator.core import web_cdp_translator as cdp_mod
+
+    monkeypatch.delenv("MANGA_TRANSLATOR_ALLOW_REMOTE_CDP", raising=False)
+
+    # 1. check_cdp_health catches WebCdpError for remote URL
+    health = cdp_mod.check_cdp_health(cdp_url="http://192.168.1.50:9333")
+    assert health["ok"] is False
+    assert health["error"] == "cdp_remote_forbidden"
+    assert health["exit_code"] == 12
+
+    # 2. CLI translate check-cdp exits 12 with cdp_remote_forbidden
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        cli_mod.cli,
+        ["--json", "translate", "check-cdp", "--cdp-url", "http://192.168.1.50:9333"],
+    )
+    assert cli_res.exit_code == 12, cli_res.output
+    payload = json.loads(cli_res.output)
+    assert payload["ok"] is False
+    assert payload["error"] == "cdp_remote_forbidden"
+
+    # 3. doctor _check_cdp returns warn instead of crashing on remote cdp_url
+    doc_check = doctor_mod._check_cdp({"cdp_url": "http://192.168.1.50:9333", "cdp_port": 9333})
+    assert doc_check["status"] == "warn"
+    assert doc_check["details"]["error"] == "cdp_remote_forbidden"
+
+    # 4. _run_cdp_interaction waits for <<<TRANSLATIONS_END>>> and finishes promptly (2 ticks) once closed
+    partial = "<<<TRANSLATIONS_START>>>\n# PAGE 0\n0\t你好"
+    complete = "<<<TRANSLATIONS_START>>>\n# PAGE 0\n0\t你好\n<<<TRANSLATIONS_END>>>"
+
+    class _FakeWsSentinel:
+        def __init__(self, states: list[dict[str, Any]]) -> None:
+            self._states = states
+            self._poll_idx = 0
+
+        async def __aenter__(self) -> "_FakeWsSentinel":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self._last_id = msg["id"]
+            self._last_method = msg["method"]
+            self._last_params = msg.get("params") or {}
+
+        async def recv(self) -> str:
+            method = self._last_method
+            params = self._last_params
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression") or "")
+                if "stopSels" in expr:
+                    idx = min(self._poll_idx, len(self._states) - 1)
+                    self._poll_idx += 1
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": self._states[idx]}}})
+                if "lastText" in expr:
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": {"count": 0, "lastText": ""}}}})
+                if "send_js" in expr or "btn.click" in expr:
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": True}}})
+                if "focus" in expr:
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": True}}})
+                if "v.length" in expr:
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": 100}}})
+                if "window.location.href" in expr:
+                    return json.dumps({"id": self._last_id, "result": {"result": {"value": "https://gemini.google.com/app"}}})
+                return json.dumps({"id": self._last_id, "result": {"result": {"value": "ok"}}})
+            return json.dumps({"id": self._last_id, "result": {}})
+
+    fake_ws_mod = types.ModuleType("websockets")
+    sentinel_ws = _FakeWsSentinel(
+        [
+            {"generating": False, "count": 1, "text": partial, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": partial, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": partial, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": partial, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": partial, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": complete, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": complete, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": complete, "url": "https://gemini.google.com/app/s1"},
+            {"generating": False, "count": 1, "text": complete, "url": "https://gemini.google.com/app/s1"},
+        ]
+    )
+    fake_ws_mod.connect = lambda *a, **kw: sentinel_ws
+    fake_now = [0.0]
+
+    def _adv_monotonic() -> float:
+        fake_now[0] += 0.1
+        return fake_now[0]
+
+    async def _fast_sleep(_delay: float) -> None:
+        fake_now[0] += 0.1
+
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=_adv_monotonic),
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_fast_sleep),
+    ):
+        res_sentinel = asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "Output between <<<TRANSLATIONS_START>>> and <<<TRANSLATIONS_END>>>",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=30,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert res_sentinel["summary"] == complete
+    # 5 partial ticks must NOT accept early; 3 complete ticks (seen + 2 stable) finish at index 8
+    assert sentinel_ws._poll_idx == 8
+
+    # 5. Serial --via cdp --no-concurrent routes through translate_via_gemlatch with skip_gateway_check=True
+    proj, _p0, _p1, _j0, _j1 = _make_two_page_workspace(tmp_path)
+    captured_kwargs: dict[str, Any] = {}
+
+    def _fake_translate_via_gemlatch(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_kwargs.update(kwargs)
+        return {
+            "ok": True,
+            "batches": 1,
+            "translated_dedup": 0,
+            "translated_regions": 2,
+            "missing": {"missing_dedup": [], "missing_regions": [], "missing_count": 0},
+            "skipped_batches": [],
+            "extracted_terms_count": 0,
+            "saved_glossary_path": "",
+            "log_file": "",
+            "patch": {"dedup": {}, "pages": {0: {0: {"translation": "早上好"}}, 1: {1: {"translation": "晚安"}}}},
+        }
+
+    with (
+        patch.object(export_mod, "run_extract", return_value={"ok": True, "processed": 2, "failed": 0}),
+        patch.object(export_mod, "run_concurrent_pipeline", side_effect=AssertionError("must not call concurrent")),
+        patch("cli_anything.manga_translator.core.web_cdp_translator.check_cdp_health", return_value={"ok": True, "url": "http://127.0.0.1:9333"}),
+        patch.object(export_mod, "translate_via_gemlatch", side_effect=_fake_translate_via_gemlatch),
+    ):
+        serial_res = export_mod.run_pipeline(
+            proj,
+            via="cdp",
+            concurrent=False,
+            inpaint=False,
+            no_render=True,
+        )
+    assert serial_res["ok"] is True
+    assert captured_kwargs.get("skip_gateway_check") is True
+    assert callable(captured_kwargs.get("invoke_fn"))
+
+    # 6. _extract_reply_meta preserves attachment_verified and prompt_truncated fields
+    meta = gl_mod._extract_reply_meta(
+        {
+            "attachment_verified": False,
+            "prompt_truncated": True,
+            "prompt_expected_len": 1000,
+            "prompt_inserted_len": 400,
+            "provider": "cdp",
+        }
+    )
+    assert meta["attachment_verified"] is False
+    assert meta["prompt_truncated"] is True
+    assert meta["prompt_expected_len"] == 1000
+    assert meta["prompt_inserted_len"] == 400
+    assert meta["provider"] == "cdp"
+
+
 
 
 

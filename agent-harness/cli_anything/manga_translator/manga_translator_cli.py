@@ -18,6 +18,7 @@ from cli_anything.manga_translator.core.agent_translator import (
     get_current_agent_batch,
     submit_agent_batch,
 )
+from cli_anything.manga_translator.core.web_cdp_translator import WebCdpError
 from cli_anything.manga_translator.core.api_translator import (
     ApiTranslateError,
     inspect_api_config,
@@ -230,6 +231,20 @@ def _handle_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
                 "message": str(exc),
                 "exit_code": exc.exit_code,
                 "details": exc.details,
+            }
+            if json_mode:
+                click.echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            else:
+                click.echo(f"Error [{exc.error}]: {exc}", err=True)
+            if state is not None and state.repl_mode:
+                return None
+            sys.exit(exc.exit_code)
+        except WebCdpError as exc:
+            payload = {
+                "ok": False,
+                "error": exc.error,
+                "detail": str(exc),
+                "exit_code": exc.exit_code,
             }
             if json_mode:
                 click.echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
@@ -1041,7 +1056,7 @@ def translate_check_cdp(state: _CliState, cdp_port: int, cdp_url: Optional[str],
     )
     _emit(state, health, msg)
     if not health.get("ok"):
-        sys.exit(12)
+        sys.exit(int(health.get("exit_code") or 12))
 
 
 @translate.command("gemlatch")
