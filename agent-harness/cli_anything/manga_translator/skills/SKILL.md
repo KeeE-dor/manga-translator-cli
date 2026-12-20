@@ -106,9 +106,10 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 
 - `10` (`gateway_unreachable`): Local GemLatch gateway is not running or delegate is disabled. **Stop immediately — never silently fall back.**
 - `4` (`needs_human`): Login, CAPTCHA, or manual browser verification required.
-- `12` (`cdp_unavailable`): Browser CDP port (default `9333`) is unreachable.
+- `5` (`cdp_timeout` / `cdp_no_response` / `cdp_incomplete`): Browser CDP request timed out, returned no response, or produced an incomplete response.
+- `12` (`cdp_unavailable` / `cdp_unreachable` / `cdp_connection_error` / `cdp_remote_forbidden` / `cdp_input_not_ready` / `cdp_login_required` / `cdp_tab_open_failed` / `cdp_focus_failed` / `cdp_protocol_error` / `cdp_missing_dependency` / `cdp_missing_ws_url`): Browser CDP endpoint (default port `9333`), tab, login state, dependency, or protocol error.
 - `15` (`rate_limited`): Upstream web model rate limit triggered.
-- `13` (`gate_mismatch`): GemLatch gate check mismatch.
+- `13` (`gate_mismatch` / `invalid_cdp_site`): GemLatch gate check mismatch or unsupported `--cdp-site` value.
 
 ## Command Groups Cheat Sheet
 

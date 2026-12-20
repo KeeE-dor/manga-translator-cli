@@ -275,6 +275,45 @@ def _expected_render_output_path(
     return out_dir / f"{img.stem}.{ext}"
 
 
+def _make_cdp_invoke_adapter(
+    *,
+    cdp_port: int,
+    cdp_url: Optional[str],
+    cdp_site: str,
+    default_timeout_sec: int,
+    caller: Any = None,
+):
+    """Build a shared invoke adapter that translates WebCdpError into GemlatchError."""
+    from cli_anything.manga_translator.core.web_cdp_translator import (
+        WebCdpError,
+        invoke_web_cdp,
+    )
+
+    _cdp_caller = caller or invoke_web_cdp
+
+    def _invoke_cdp_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return _cdp_caller(
+                _task_text,
+                cdp_port=int(kwargs.get("cdp_port") or cdp_port),
+                cdp_url=cdp_url,
+                cdp_site=cdp_site,
+                attach_files=kwargs.get("attach_files"),
+                timeout_sec=int(kwargs.get("timeout_sec") or default_timeout_sec or 240),
+                continue_chat=bool(kwargs.get("continue_chat", False)),
+                delete_old_chat_url=kwargs.get("delete_old_chat_url"),
+            )
+        except WebCdpError as exc:
+            raise GemlatchError(
+                str(exc),
+                exit_code=exc.exit_code,
+                error=exc.error,
+                details=exc.details,
+            ) from exc
+
+    return _invoke_cdp_adapter
+
+
 def run_concurrent_pipeline(
     project: dict[str, Any],
     *,
@@ -380,9 +419,7 @@ def run_concurrent_pipeline(
         invoke_fn = _invoke_api_adapter
     elif norm_via == "cdp":
         from cli_anything.manga_translator.core.web_cdp_translator import (
-            WebCdpError,
             check_cdp_health,
-            invoke_web_cdp,
         )
 
         if invoke_gemlatch_fn is None:
@@ -405,29 +442,13 @@ def run_concurrent_pipeline(
                     details=cdp_health,
                 )
         binary = ""
-        _cdp_caller = invoke_gemlatch_fn or invoke_web_cdp
-
-        def _invoke_cdp_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
-            try:
-                return _cdp_caller(
-                    _task_text,
-                    cdp_port=int(kwargs.get("cdp_port") or cdp_port),
-                    cdp_url=cdp_url,
-                    cdp_site=cdp_site,
-                    attach_files=kwargs.get("attach_files"),
-                    timeout_sec=int(kwargs.get("timeout_sec") or gemlatch_timeout_sec or 240),
-                    continue_chat=bool(kwargs.get("continue_chat", False)),
-                    delete_old_chat_url=kwargs.get("delete_old_chat_url"),
-                )
-            except WebCdpError as exc:
-                raise GemlatchError(
-                    str(exc),
-                    exit_code=exc.exit_code,
-                    error=exc.error,
-                    details=exc.details,
-                ) from exc
-
-        invoke_fn = _invoke_cdp_adapter
+        invoke_fn = _make_cdp_invoke_adapter(
+            cdp_port=cdp_port,
+            cdp_url=cdp_url,
+            cdp_site=cdp_site,
+            default_timeout_sec=gemlatch_timeout_sec or 240,
+            caller=invoke_gemlatch_fn,
+        )
     else:
         health = check_gemlatch_health(port=port)
         if not health.get("ok"):
@@ -2200,9 +2221,7 @@ def run_pipeline(
         summary["stages"]["apply"] = apply_res
     elif mode == "cdp":
         from cli_anything.manga_translator.core.web_cdp_translator import (
-            WebCdpError,
             check_cdp_health,
-            invoke_web_cdp,
         )
 
         cdp_health = check_cdp_health(cdp_port=cdp_port, cdp_url=cdp_url, site=cdp_site)
@@ -2224,25 +2243,12 @@ def run_pipeline(
                 details=cdp_health,
             )
 
-        def _invoke_cdp_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
-            try:
-                return invoke_web_cdp(
-                    _task_text,
-                    cdp_port=int(kwargs.get("cdp_port") or cdp_port),
-                    cdp_url=cdp_url,
-                    cdp_site=cdp_site,
-                    attach_files=kwargs.get("attach_files"),
-                    timeout_sec=int(kwargs.get("timeout_sec") or gemlatch_timeout_sec or 240),
-                    continue_chat=bool(kwargs.get("continue_chat", False)),
-                    delete_old_chat_url=kwargs.get("delete_old_chat_url"),
-                )
-            except WebCdpError as exc:
-                raise GemlatchError(
-                    str(exc),
-                    exit_code=exc.exit_code,
-                    error=exc.error,
-                    details=exc.details,
-                ) from exc
+        _invoke_cdp_adapter = _make_cdp_invoke_adapter(
+            cdp_port=cdp_port,
+            cdp_url=cdp_url,
+            cdp_site=cdp_site,
+            default_timeout_sec=gemlatch_timeout_sec or 240,
+        )
 
         trans_res = translate_via_gemlatch(
             project,
