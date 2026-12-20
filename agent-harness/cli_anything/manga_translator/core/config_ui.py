@@ -397,7 +397,7 @@ def serve_config_ui(
         server.server_close()
 
 
-_HTML_TEMPLATE = """<!doctype html>
+_HTML_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
