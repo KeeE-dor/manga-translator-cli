@@ -144,8 +144,8 @@ if (-not $CliOnly) {
 $HarnessDir = Join-Path $RepoRoot "agent-harness"
 Invoke-Checked $PythonExe (@("-m", "pip", "install", "-e", $HarnessDir) + $PipIndexArgs)
 
-# 4. Initialize config/cli_config.json without overwriting existing config
-Write-Step "4/5 Initializing CLI configuration"
+# 4. Initialize config/cli_config.json and config/config.json without overwriting existing configs
+Write-Step "4/5 Initializing CLI & engine configuration"
 $CliCfg = Join-Path $RepoRoot "config\cli_config.json"
 $CliExample = Join-Path $RepoRoot "config\cli_config.example.json"
 if (-not (Test-Path -LiteralPath $CliCfg) -and (Test-Path -LiteralPath $CliExample)) {
@@ -153,6 +153,14 @@ if (-not (Test-Path -LiteralPath $CliCfg) -and (Test-Path -LiteralPath $CliExamp
     Write-Host "Created $CliCfg from cli_config.example.json." -ForegroundColor Green
 } else {
     Write-Host "Keeping existing CLI config at $CliCfg."
+}
+$EngCfg = Join-Path $RepoRoot "config\config.json"
+$EngExample = Join-Path $RepoRoot "config\config-example.json"
+if (-not (Test-Path -LiteralPath $EngCfg) -and (Test-Path -LiteralPath $EngExample)) {
+    Copy-Item -LiteralPath $EngExample -Destination $EngCfg
+    Write-Host "Created $EngCfg from config-example.json." -ForegroundColor Green
+} else {
+    Write-Host "Keeping existing engine config at $EngCfg."
 }
 
 # 5. Run doctor check
