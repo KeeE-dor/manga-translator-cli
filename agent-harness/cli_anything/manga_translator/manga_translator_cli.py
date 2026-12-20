@@ -480,7 +480,7 @@ def config_cli_show(state: _CliState) -> None:
     _emit(
         state,
         payload,
-        f"CLI config (via={cfg.get('via')}, self_translate={cfg.get('self_translate')}, batch_pages={cfg.get('batch_pages')}) from {user_path if user_path.is_file() else example_path}",
+        f"CLI config (via={cfg.get('via')}, batch_pages={cfg.get('batch_pages')}) from {user_path if user_path.is_file() else example_path}",
     )
 
 
@@ -498,21 +498,22 @@ def config_cli_set(state: _CliState, key: str, value: str) -> None:
         if norm_via not in {"gemlatch", "agent", "api", "cmd", "builtin"}:
             raise click.UsageError(f"Invalid via '{norm_via}'. Expected gemlatch, agent, api, cmd, or builtin.")
         cfg["via"] = norm_via
-        cfg["self_translate"] = norm_via == "agent"
     elif key == "self_translate":
         flag = bool(parsed)
-        cfg["self_translate"] = flag
         if flag:
             cfg["via"] = "agent"
         elif cfg.get("via") == "agent":
             cfg["via"] = "gemlatch"
     else:
         cfg[key] = parsed
+    cfg.pop("self_translate", None)
     saved = save_cli_config(cfg) if not state.dry_run else get_cli_config_paths()[0]
+    reported_val = cfg.get("via") if key == "self_translate" else cfg.get(key)
+    reported_key = "via" if key == "self_translate" else key
     _emit(
         state,
-        {"ok": True, "key": key, "value": cfg.get(key), "config_path": str(saved), "dry_run": state.dry_run},
-        f"Updated CLI config {key}={cfg.get(key)!r} ({saved})",
+        {"ok": True, "key": reported_key, "value": reported_val, "config_path": str(saved), "dry_run": state.dry_run},
+        f"Updated CLI config {reported_key}={reported_val!r} ({saved})",
     )
 
 
@@ -1593,7 +1594,7 @@ def pipeline_run(
     via_from_cli = _from_cli("via")
     self_from_cli = _from_cli("self_translate")
     raw_via = via if via_from_cli else str(cli_cfg.get("via", via))
-    raw_self = self_translate if self_from_cli else bool(cli_cfg.get("self_translate", self_translate))
+    raw_self = self_translate if self_from_cli else (str(raw_via).strip().lower() == "agent")
 
     explicit_gl_opts = [
         name for name in GEMLATCH_ONLY_OPTIONS if _from_cli(name)

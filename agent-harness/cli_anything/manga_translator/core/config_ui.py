@@ -41,9 +41,8 @@ SECTION_LABELS: dict[str, tuple[str, str]] = {
 
 FIELD_META_ZH: dict[str, tuple[str, str]] = {
     # agent_cli
-    "agent_cli.via": ("翻译通道", "默认翻译模式：agent（当前 Agent 自翻）、gemlatch（网页 Gemini）、api（直连 API）"),
+    "agent_cli.via": ("翻译通道", "唯一翻译模式开关：agent（Agent 自翻）、gemlatch（网页 Gemini）、api（直连 API）"),
     "agent_cli.target_lang": ("目标语言", "例如 CHS（简体中文）、CHT（繁体中文）、ENG（英文）"),
-    "agent_cli.self_translate": ("Agent 自翻", "启用后由当前调用的 Agent 直接翻译导出的原文"),
     "agent_cli.concurrent": ("流水线并发", "提取与翻译阶段并发执行"),
     "agent_cli.batch_pages": ("每批页数", "每次翻译批次打包多少页"),
     "agent_cli.batch_regions": ("每批文本块上限", "单批最多包含多少个文本区域"),
@@ -109,7 +108,7 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "render.rtl": ("从右到左", "日漫阅读习惯建议开启"),
     # translator
     "translator.target_lang": ("目标语言", "与 agent_cli.target_lang 保持一致"),
-    "translator.translator": ("内置翻译后端", "仅直接调用引擎翻译时使用"),
+    "translator.translator": ("内置翻译后端（非 CLI 主控）", "仅直接调用底层引擎翻译时生效；平时走 CLI 流水线请改 agent_cli.via"),
     "translator.enable_post_translation_check": ("译后质量检查", "检查漏翻/重复/残留"),
     # upscale / colorizer / cli / root
     "upscale.upscaler": ("超分模型", "放大后端"),

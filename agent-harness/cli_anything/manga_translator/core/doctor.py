@@ -198,7 +198,6 @@ def _check_configs(root: Optional[Path]) -> tuple[dict[str, Any], dict[str, Any]
     try:
         cli_cfg = load_cli_config(repo_root=root)
         details["effective_via"] = cli_cfg.get("via")
-        details["self_translate"] = cli_cfg.get("self_translate")
         details["concurrent"] = cli_cfg.get("concurrent")
     except Exception as exc:
         return (

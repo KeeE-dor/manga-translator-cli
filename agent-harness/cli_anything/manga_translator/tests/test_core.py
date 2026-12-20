@@ -1661,16 +1661,16 @@ def test_cli_config_dual_defaults_and_exclusivity(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # Without user config.json -> example defaults to via=agent
+    # Without user config.json -> example defaults to via=agent (legacy self_translate stripped)
     cfg_github = load_cli_config(repo_root)
     assert cfg_github["via"] == "agent"
-    assert cfg_github["self_translate"] is True
+    assert "self_translate" not in cfg_github
 
     # With local config.json -> agent_cli overrides example
     save_cli_config({"via": "gemlatch", "self_translate": False, "batch_pages": 7}, repo_root)
     cfg_local = load_cli_config(repo_root)
     assert cfg_local["via"] == "gemlatch"
-    assert cfg_local["self_translate"] is False
+    assert "self_translate" not in cfg_local
     assert cfg_local["batch_pages"] == 7
 
     # Legacy cli_config.json fallback read
@@ -1844,7 +1844,7 @@ def test_cli_config_commands(tmp_path: Path) -> None:
         assert r_show2.exit_code == 0
         cfg2 = json.loads(r_show2.output)["config"]
         assert cfg2["via"] == "gemlatch"
-        assert cfg2["self_translate"] is False
+        assert "self_translate" not in cfg2
 
         r_set_idle = runner.invoke(cli_mod.cli, ["--json", "config", "cli-set", "daemon_idle_timeout", "120"])
         assert r_set_idle.exit_code == 0
@@ -2708,7 +2708,7 @@ def test_cli_config_set_via_api_and_config_file_exclusivity(tmp_path: Path, monk
     runner = CliRunner()
     res = runner.invoke(cli, ["--json", "config", "cli-set", "via", "api"])
     assert res.exit_code == 0, res.output
-    assert saved_cfgs and saved_cfgs[0]["via"] == "api" and saved_cfgs[0]["self_translate"] is False
+    assert saved_cfgs and saved_cfgs[0]["via"] == "api" and "self_translate" not in saved_cfgs[0]
 
     # Config-file exclusivity must reject via='api' + self_translate=True
     with pytest.raises(ValueError):

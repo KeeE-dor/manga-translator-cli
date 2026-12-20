@@ -15,7 +15,6 @@ LEGACY_CLI_CONFIG_EXAMPLE_FILENAME = "cli_config.example.json"
 
 DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "via": "agent",
-    "self_translate": True,
     "concurrent": True,
     "target_lang": "CHS",
     "prompt_file": None,
@@ -108,6 +107,7 @@ def load_cli_config(repo_root: Optional[Path] = None) -> dict[str, Any]:
     user_data = _read_json_dict(user_path)
     if isinstance(user_data.get("agent_cli"), dict):
         merged.update(user_data["agent_cli"])
+    merged.pop("self_translate", None)
     return merged
 
 
@@ -118,7 +118,9 @@ def save_cli_config(config_data: dict[str, Any], repo_root: Optional[Path] = Non
     full_cfg = _read_json_dict(user_path)
     if not full_cfg:
         full_cfg = _read_json_dict(example_path)
-    full_cfg["agent_cli"] = dict(config_data)
+    cleaned = dict(config_data)
+    cleaned.pop("self_translate", None)
+    full_cfg["agent_cli"] = cleaned
     tmp_path = user_path.with_suffix(".json.tmp")
     tmp_path.write_text(
         json.dumps(full_cfg, ensure_ascii=False, indent=2) + "\n",

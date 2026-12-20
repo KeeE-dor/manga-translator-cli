@@ -140,7 +140,6 @@
   "use_custom_api_params": false,
   "agent_cli": {
     "via": "agent",
-    "self_translate": true,
     "concurrent": true,
     "target_lang": "CHS",
     "prompt_file": null,
