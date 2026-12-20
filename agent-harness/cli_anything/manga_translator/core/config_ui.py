@@ -44,6 +44,8 @@ SECTION_LABELS: dict[str, tuple[str, str]] = {
     "root": ("全局杂项 root", "控制全局排序、蒙版膨胀等底层参数"),
     "text_replacements": ("文本替换规则", "编辑 config/text_replacements.yaml（支持普通/正则替换与竖排标点映射）"),
     "rich_text_rules": ("富文本/旋转规则", "编辑 config/rich_text_rules.yaml（支持竖排旋转 -90°、纵中横 tcy 等）"),
+    "aux_files": ("过滤词与辅助文件", "编辑 filter_list.json、custom_api_params.json、translation_template.json"),
+    "glossaries": ("术语表 glossaries", "查看与编辑 dict/glossaries/*.yaml 术语表"),
 }
 
 FIELD_META_ZH: dict[str, tuple[str, str]] = {
@@ -232,7 +234,16 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
             }
         )
 
-    section_order = ["quick", "agent_cli", *SECTIONS, "root", "text_replacements", "rich_text_rules"]
+    section_order = [
+        "quick",
+        "agent_cli",
+        *SECTIONS,
+        "root",
+        "text_replacements",
+        "rich_text_rules",
+        "aux_files",
+        "glossaries",
+    ]
     sections = [
         {
             "id": sec_id,
@@ -246,6 +257,9 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
     full_config = load_engine_config(root)
     full_config["agent_cli"] = load_cli_config(root)
     rules = load_ui_rules(root)
+    fonts = scan_local_fonts(root)
+    aux_files = load_aux_files(root)
+    glossaries = load_ui_glossaries(root)
 
     return {
         "config_path": str(cfg_path),
@@ -255,7 +269,166 @@ def build_config_ui_schema(repo_root: Optional[Path] = None) -> dict[str, Any]:
         "params": params,
         "config": full_config,
         "rules": rules,
+        "fonts": fonts,
+        "aux_files": aux_files,
+        "glossaries": glossaries,
     }
+
+
+_FONT_SCAN_CACHE: dict[tuple[str, int], list[dict[str, str]]] = {}
+_AUX_FILE_SPECS: dict[str, tuple[str, bool]] = {
+    "filter_list.json": ("过滤词列表（contains / exact）", True),
+    "custom_api_params.json": ("自定义 API 附加参数", True),
+    "translation_template.json": ("翻译提示模板文本", False),
+}
+
+
+def _read_font_family_name(font_path: Path) -> str:
+    """Fast-read primary font family name via fontTools (falls back to file stem)."""
+    try:
+        from fontTools.ttLib import TTFont
+
+        kw = {"fontNumber": 0} if font_path.suffix.lower() == ".ttc" else {}
+        with TTFont(str(font_path), lazy=True, **kw) as tf:
+            name_tbl = tf["name"]
+            # Prefer Windows Unicode family name (nameID=1), then any nameID=1
+            preferred = name_tbl.getName(1, 3, 1, 0x0804) or name_tbl.getName(1, 3, 1, 0x0409)
+            if preferred:
+                val = preferred.toUnicode().strip()
+                if val:
+                    return val
+            for rec in name_tbl.names:
+                if rec.nameID == 1:
+                    try:
+                        val = rec.toUnicode().strip()
+                        if val:
+                            return val
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    return font_path.stem
+
+
+def scan_local_fonts(repo_root: Optional[Path] = None) -> list[dict[str, str]]:
+    """Scan ``<repo_root>/fonts/`` for font files and return unique family entries."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    fonts_dir = root / "fonts"
+    if not fonts_dir.is_dir():
+        return []
+    files = sorted(
+        p for p in fonts_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".ttf", ".otf", ".ttc"}
+    )
+    cache_key = (str(fonts_dir.resolve()), len(files))
+    cached = _FONT_SCAN_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+    seen: dict[str, str] = {}
+    for fpath in files:
+        fam = _read_font_family_name(fpath)
+        if fam not in seen:
+            seen[fam] = fpath.name
+    rows = [{"family": fam, "file": fname} for fam, fname in sorted(seen.items(), key=lambda x: x[0].lower())]
+    _FONT_SCAN_CACHE[cache_key] = rows
+    return list(rows)
+
+
+def load_aux_files(repo_root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Load auxiliary config files under ``<repo_root>/config/``."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    cfg_dir = root / "config"
+    out: dict[str, dict[str, Any]] = {}
+    for fname, (desc, is_json) in _AUX_FILE_SPECS.items():
+        fpath = cfg_dir / fname
+        content = fpath.read_text(encoding="utf-8") if fpath.is_file() else ("{}\n" if is_json else "")
+        out[fname] = {
+            "name": fname,
+            "path": str(fpath),
+            "description": desc,
+            "is_json": is_json,
+            "content": content,
+        }
+    return out
+
+
+def save_aux_file(name: str, content: str, repo_root: Optional[Path] = None) -> Path:
+    """Validate and atomically write an auxiliary config file under ``<repo_root>/config/``."""
+    if name not in _AUX_FILE_SPECS:
+        raise ValueError(f"Unsupported aux config file: {name!r}")
+    _desc, is_json = _AUX_FILE_SPECS[name]
+    text = str(content or "")
+    if is_json:
+        try:
+            parsed = json.loads(text)
+        except Exception as exc:
+            raise ValueError(f"{name} 不是合法 JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{name} 根节点必须是 JSON 对象")
+        text = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+    root = repo_root if repo_root is not None else find_repo_root()
+    target = root / "config" / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+def _safe_glossary_filename(name: str) -> str:
+    clean = Path(str(name or "").strip()).name
+    if not clean or clean in {".", ".."}:
+        raise ValueError("术语表文件名不能为空")
+    if not clean.lower().endswith((".yaml", ".yml")):
+        clean += ".yaml"
+    if not re.match(r"^[\w.\-\u4e00-\u9fff()\[\] ]+$", clean):
+        raise ValueError(f"术语表文件名包含非法字符: {clean!r}")
+    return clean
+
+
+def load_ui_glossaries(repo_root: Optional[Path] = None) -> list[dict[str, str]]:
+    """List YAML glossary files under ``<repo_root>/dict/glossaries/``."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    gdir = root / "dict" / "glossaries"
+    if not gdir.is_dir():
+        return []
+    rows: list[dict[str, str]] = []
+    for p in sorted(gdir.iterdir()):
+        if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}:
+            try:
+                content = p.read_text(encoding="utf-8")
+            except Exception:
+                content = ""
+            rows.append({"name": p.name, "path": str(p), "content": content})
+    return rows
+
+
+def save_ui_glossary(name: str, content: str, repo_root: Optional[Path] = None) -> Path:
+    """Validate YAML syntax and save ``<repo_root>/dict/glossaries/<name>``."""
+    fname = _safe_glossary_filename(name)
+    text = str(content or "")
+    try:
+        yaml.safe_load(text)
+    except Exception as exc:
+        raise ValueError(f"YAML 语法错误: {exc}") from exc
+    root = repo_root if repo_root is not None else find_repo_root()
+    target = root / "dict" / "glossaries" / fname
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+def delete_ui_glossary(name: str, repo_root: Optional[Path] = None) -> bool:
+    """Delete a glossary YAML file under ``<repo_root>/dict/glossaries/``."""
+    fname = _safe_glossary_filename(name)
+    root = repo_root if repo_root is not None else find_repo_root()
+    target = root / "dict" / "glossaries" / fname
+    if target.is_file():
+        target.unlink()
+        return True
+    return False
 
 
 def _empty_rules_doc() -> dict[str, list[dict[str, Any]]]:
@@ -473,6 +646,59 @@ def _make_handler(repo_root: Path):
                         {
                             "ok": True,
                             "path": str(saved),
+                            "schema": build_config_ui_schema(repo_root),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/rules/import-yaml":
+                try:
+                    kind = str(body.get("kind") or "")
+                    raw_yaml = str(body.get("yaml_text") or "")
+                    parsed_yaml = yaml.safe_load(raw_yaml)
+                    if not isinstance(parsed_yaml, dict):
+                        raise ValueError("YAML 根节点必须是包含 common/horizontal/vertical 的映射对象")
+                    saved = save_ui_rules(kind, parsed_yaml, repo_root)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "path": str(saved),
+                            "schema": build_config_ui_schema(repo_root),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/aux":
+                try:
+                    name = str(body.get("name") or "")
+                    content = str(body.get("content") or "")
+                    saved = save_aux_file(name, content, repo_root)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "path": str(saved),
+                            "schema": build_config_ui_schema(repo_root),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/glossary":
+                try:
+                    action = str(body.get("action") or "save")
+                    name = str(body.get("name") or "")
+                    if action == "delete":
+                        delete_ui_glossary(name, repo_root)
+                    else:
+                        save_ui_glossary(name, str(body.get("content") or ""), repo_root)
+                    self._send_json(
+                        {
+                            "ok": True,
                             "schema": build_config_ui_schema(repo_root),
                         }
                     )
@@ -870,6 +1096,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
     font-size: 12px;
     font-family: ui-monospace, Consolas, monospace;
   }
+  .code-editor {
+    width: 100%;
+    min-height: 300px;
+    padding: 12px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    resize: vertical;
+  }
   @media (max-width: 760px) {
     .layout { flex-direction: column; }
     aside { width: 100%; max-height: 160px; border-right: none; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 4px; }
@@ -903,6 +1142,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   <main id="main"></main>
 </div>
 <div id="toast" class="toast"></div>
+<datalist id="fontFamilyList"></datalist>
 <dialog id="jsonDialog">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <strong>当前 config.json 预览（含未保存改动）</strong>
@@ -922,7 +1162,11 @@ const IS_SERVER = EMBEDDED_SCHEMA === null;
 let schema = null;
 let workingConfig = {};
 let workingRules = { text_replacements: { common: [], horizontal: [], vertical: [] }, rich_text_rules: { common: [], horizontal: [], vertical: [] } };
+let workingAux = {};
+let workingGlossaries = [];
 let activeRuleGroup = "vertical";
+let activeAuxFile = "filter_list.json";
+let activeGlossaryName = "";
 let activeSection = "quick";
 let searchTerm = "";
 let onlyModified = false;
@@ -999,6 +1243,10 @@ function renderNav() {
       const doc = workingRules[sec.id] || { common: [], horizontal: [], vertical: [] };
       const total = (doc.common || []).length + (doc.horizontal || []).length + (doc.vertical || []).length;
       countText = String(total);
+    } else if (sec.id === "aux_files") {
+      countText = String(Object.keys(workingAux || {}).length);
+    } else if (sec.id === "glossaries") {
+      countText = String((workingGlossaries || []).length);
     } else {
       const items = schema.params.filter((p) =>
         sec.id === "quick" ? p.quick : p.section === sec.id
@@ -1108,7 +1356,12 @@ function makeControl(param) {
   } else {
     const inp = document.createElement("input");
     inp.type = "text";
-    inp.placeholder = opt ? "留空为 null" : "";
+    if (param.name === "render.font_family") {
+      inp.setAttribute("list", "fontFamilyList");
+      inp.placeholder = "可从 fonts/ 下拉选择或手填系统字体名";
+    } else {
+      inp.placeholder = opt ? "留空为 null" : "";
+    }
     inp.value = cur === null || cur === undefined ? "" : String(cur);
     inp.oninput = () => {
       const raw = inp.value;
@@ -1129,6 +1382,24 @@ function makeControl(param) {
   };
   wrap.appendChild(resetBtn);
   return wrap;
+}
+
+function yamlSerializeObj(obj, indent) {
+  const pad = " ".repeat(indent);
+  const entries = Object.entries(obj || {});
+  if (!entries.length) return "{}";
+  const out = [];
+  for (const [k, v] of entries) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const sub = Object.keys(v).length ? "\n" + yamlSerializeObj(v, indent + 2) : " {}";
+      out.push(`${pad}${k}:${sub}`);
+    } else if (typeof v === "boolean" || typeof v === "number" || v === null) {
+      out.push(`${pad}${k}: ${v === null ? "null" : String(v)}`);
+    } else {
+      out.push(`${pad}${k}: ${JSON.stringify(String(v))}`);
+    }
+  }
+  return out.join("\n");
 }
 
 function dumpSimpleYaml(kind, doc) {
@@ -1152,11 +1423,9 @@ function dumpSimpleYaml(kind, doc) {
         lines.push(`- enabled: ${r.enabled === false ? "false" : "true"}`);
         lines.push(`  pattern: ${esc(r.pattern || "")}`);
         lines.push(`  regex: ${r.regex ? "true" : "false"}`);
-        const rot = Number(((r.style || {}).transform || {}).rotation || 0);
-        if (rot !== 0) {
-          lines.push(`  style:`);
-          lines.push(`    transform:`);
-          lines.push(`      rotation: ${rot}`);
+        const st = r.style && typeof r.style === "object" ? r.style : {};
+        if (Object.keys(st).length) {
+          lines.push(`  style:\n${yamlSerializeObj(st, 4)}`);
         } else {
           lines.push(`  style: {}`);
         }
@@ -1195,7 +1464,7 @@ async function saveRules(kind) {
     const data = await resp.json();
     if (!resp.ok || !data.ok) throw new Error(data.error || "保存规则失败");
     schema = data.schema;
-    syncWorkingRulesFromSchema();
+    syncWorkingExtrasFromSchema();
     renderNav();
     renderMain();
     showToast(`已保存 ${kind}.yaml`, "ok");
@@ -1240,6 +1509,43 @@ function renderRulesSection(kind) {
   };
   bar.appendChild(addBtn);
 
+  const impLbl = document.createElement("label");
+  impLbl.className = "btn-label";
+  impLbl.textContent = "导入 YAML";
+  const impInput = document.createElement("input");
+  impInput.type = "file";
+  impInput.accept = ".yaml,.yml,text/yaml";
+  impInput.hidden = true;
+  impInput.onchange = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    if (!IS_SERVER) {
+      showToast("导入 YAML 需要直连模式（运行 manga-translator-cli config ui）", "err");
+      e.target.value = "";
+      return;
+    }
+    try {
+      const yamlText = await f.text();
+      const resp = await fetch("/api/rules/import-yaml", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, yaml_text: yamlText }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || "导入失败");
+      schema = data.schema;
+      syncWorkingExtrasFromSchema();
+      renderNav();
+      renderMain();
+      showToast(`已导入并保存 ${kind}.yaml`, "ok");
+    } catch (err) {
+      showToast("导入失败: " + err.message, "err");
+    }
+    e.target.value = "";
+  };
+  impLbl.appendChild(impInput);
+  bar.appendChild(impLbl);
+
   const expBtn = document.createElement("button");
   expBtn.type = "button";
   expBtn.textContent = "导出 YAML";
@@ -1254,10 +1560,19 @@ function renderRulesSection(kind) {
   bar.appendChild(saveRuleBtn);
   main.appendChild(bar);
 
-  if (!list.length) {
+  const q = searchTerm.trim().toLowerCase();
+  const indexedRows = list
+    .map((rule, idx) => ({ rule, idx }))
+    .filter(({ rule }) => {
+      if (!q) return true;
+      const hay = [rule.pattern, rule.replace, rule.comment, rule.ruby].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+  if (!indexedRows.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = "当前分组暂无规则，点击「+ 新增规则」添加。";
+    empty.textContent = q ? "当前分组没有匹配的规则。" : "当前分组暂无规则，点击「+ 新增规则」添加。";
     main.appendChild(empty);
     return;
   }
@@ -1273,7 +1588,7 @@ function renderRulesSection(kind) {
   table.appendChild(thead);
 
   const tbody = document.createElement("tbody");
-  list.forEach((rule, idx) => {
+  indexedRows.forEach(({ rule, idx }) => {
     const tr = document.createElement("tr");
 
     const tdEn = document.createElement("td");
@@ -1327,7 +1642,10 @@ function renderRulesSection(kind) {
         const v = Number(inRot.value);
         if (!Number.isNaN(v)) {
           if (v === 0) {
-            rule.style = {};
+            if (rule.style && rule.style.transform) {
+              delete rule.style.transform.rotation;
+              if (!Object.keys(rule.style.transform).length) delete rule.style.transform;
+            }
           } else {
             rule.style = rule.style || {};
             rule.style.transform = Object.assign({}, rule.style.transform || {}, { rotation: v });
@@ -1373,13 +1691,213 @@ function renderRulesSection(kind) {
   main.appendChild(table);
 }
 
+function renderAuxSection() {
+  const main = $("main");
+  const meta = schema.sections.find((s) => s.id === "aux_files") || { label: "过滤词与辅助文件", description: "" };
+  const head = document.createElement("div");
+  head.className = "section-head";
+  head.innerHTML = `<h2>${escHtml(meta.label)}</h2><p>${escHtml(meta.description)}</p>`;
+  main.appendChild(head);
+
+  const names = Object.keys(workingAux || {});
+  if (!names.length) {
+    main.innerHTML += '<div class="empty">暂无辅助配置文件。</div>';
+    return;
+  }
+  if (!workingAux[activeAuxFile]) activeAuxFile = names[0];
+  const cur = workingAux[activeAuxFile];
+
+  const bar = document.createElement("div");
+  bar.className = "rule-bar";
+  for (const name of names) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab-btn" + (activeAuxFile === name ? " active" : "");
+    btn.textContent = name;
+    btn.onclick = () => { activeAuxFile = name; renderMain(); };
+    bar.appendChild(btn);
+  }
+  const saveAuxBtn = document.createElement("button");
+  saveAuxBtn.type = "button";
+  saveAuxBtn.className = "primary";
+  saveAuxBtn.textContent = IS_SERVER ? `保存 ${cur.name}` : `导出 ${cur.name}`;
+  saveAuxBtn.onclick = async () => {
+    if (!IS_SERVER) {
+      const blob = new Blob([cur.content || ""], { type: "text/plain;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = cur.name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      showToast(`已导出 ${cur.name}`, "ok");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/aux", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: cur.name, content: cur.content }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || "保存失败");
+      schema = data.schema;
+      syncWorkingExtrasFromSchema();
+      renderMain();
+      showToast(`已保存 ${cur.name}`, "ok");
+    } catch (err) {
+      showToast("保存失败: " + err.message, "err");
+    }
+  };
+  bar.appendChild(saveAuxBtn);
+  main.appendChild(bar);
+
+  const desc = document.createElement("p");
+  desc.style.cssText = "font-size:12px;color:var(--muted);margin:0 0 8px;";
+  desc.textContent = `${cur.description}（${cur.path}）`;
+  main.appendChild(desc);
+
+  const ta = document.createElement("textarea");
+  ta.className = "code-editor";
+  ta.value = cur.content || "";
+  ta.oninput = () => { cur.content = ta.value; };
+  main.appendChild(ta);
+}
+
+function renderGlossariesSection() {
+  const main = $("main");
+  const meta = schema.sections.find((s) => s.id === "glossaries") || { label: "术语表 glossaries", description: "" };
+  const head = document.createElement("div");
+  head.className = "section-head";
+  head.innerHTML = `<h2>${escHtml(meta.label)}</h2><p>${escHtml(meta.description)}</p>`;
+  main.appendChild(head);
+
+  const bar = document.createElement("div");
+  bar.className = "rule-bar";
+  for (const g of workingGlossaries) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab-btn" + (activeGlossaryName === g.name ? " active" : "");
+    btn.textContent = g.name;
+    btn.onclick = () => { activeGlossaryName = g.name; renderMain(); };
+    bar.appendChild(btn);
+  }
+  const newBtn = document.createElement("button");
+  newBtn.type = "button";
+  newBtn.textContent = "+ 新建术语表";
+  newBtn.onclick = () => {
+    const raw = prompt("输入术语表文件名（如 my_manga.yaml）：");
+    if (!raw || !raw.trim()) return;
+    const fname = raw.trim().endsWith(".yaml") || raw.trim().endsWith(".yml") ? raw.trim() : raw.trim() + ".yaml";
+    if (!workingGlossaries.some((x) => x.name === fname)) {
+      workingGlossaries.push({ name: fname, path: `dict/glossaries/${fname}`, content: "Person:\n  - original: \"\"\n    translation: \"\"\n" });
+    }
+    activeGlossaryName = fname;
+    renderNav();
+    renderMain();
+  };
+  bar.appendChild(newBtn);
+  main.appendChild(bar);
+
+  if (!workingGlossaries.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "dict/glossaries/ 暂无术语表，点击「+ 新建术语表」创建。";
+    main.appendChild(empty);
+    return;
+  }
+  let cur = workingGlossaries.find((g) => g.name === activeGlossaryName);
+  if (!cur) {
+    cur = workingGlossaries[0];
+    activeGlossaryName = cur.name;
+  }
+
+  const actBar = document.createElement("div");
+  actBar.className = "rule-bar";
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "primary";
+  saveBtn.textContent = IS_SERVER ? `保存 ${cur.name}` : `导出 ${cur.name}`;
+  saveBtn.onclick = async () => {
+    if (!IS_SERVER) {
+      const blob = new Blob([cur.content || ""], { type: "text/yaml;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = cur.name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      showToast(`已导出 ${cur.name}`, "ok");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/glossary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "save", name: cur.name, content: cur.content }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || "保存失败");
+      schema = data.schema;
+      syncWorkingExtrasFromSchema();
+      renderNav();
+      renderMain();
+      showToast(`已保存 ${cur.name}`, "ok");
+    } catch (err) {
+      showToast("保存失败: " + err.message, "err");
+    }
+  };
+  actBar.appendChild(saveBtn);
+
+  if (IS_SERVER) {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "danger";
+    delBtn.textContent = "删除此术语表";
+    delBtn.onclick = async () => {
+      if (!confirm(`确定删除术语表 ${cur.name} 吗？`)) return;
+      try {
+        const resp = await fetch("/api/glossary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "delete", name: cur.name }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "删除失败");
+        schema = data.schema;
+        activeGlossaryName = "";
+        syncWorkingExtrasFromSchema();
+        renderNav();
+        renderMain();
+        showToast(`已删除 ${cur.name}`, "ok");
+      } catch (err) {
+        showToast("删除失败: " + err.message, "err");
+      }
+    };
+    actBar.appendChild(delBtn);
+  }
+  main.appendChild(actBar);
+
+  const ta = document.createElement("textarea");
+  ta.className = "code-editor";
+  ta.value = cur.content || "";
+  ta.oninput = () => { cur.content = ta.value; };
+  main.appendChild(ta);
+}
+
 function renderMain() {
   const main = $("main");
   main.innerHTML = "";
 
   const q = searchTerm.trim().toLowerCase();
-  if (!q && (activeSection === "text_replacements" || activeSection === "rich_text_rules")) {
+  if (activeSection === "text_replacements" || activeSection === "rich_text_rules") {
     renderRulesSection(activeSection);
+    return;
+  }
+  if (!q && activeSection === "aux_files") {
+    renderAuxSection();
+    return;
+  }
+  if (!q && activeSection === "glossaries") {
+    renderGlossariesSection();
     return;
   }
   let items = schema.params.filter((p) => {
@@ -1501,12 +2019,24 @@ async function resetAll() {
   }
 }
 
-function syncWorkingRulesFromSchema() {
+function syncWorkingExtrasFromSchema() {
   const r = (schema && schema.rules) || {};
   workingRules = {
     text_replacements: deepClone((r.text_replacements && r.text_replacements.data) || { common: [], horizontal: [], vertical: [] }),
     rich_text_rules: deepClone((r.rich_text_rules && r.rich_text_rules.data) || { common: [], horizontal: [], vertical: [] }),
   };
+  workingAux = deepClone((schema && schema.aux_files) || {});
+  workingGlossaries = deepClone((schema && schema.glossaries) || []);
+  const dl = $("fontFamilyList");
+  if (dl) {
+    dl.innerHTML = "";
+    for (const f of ((schema && schema.fonts) || [])) {
+      const opt = document.createElement("option");
+      opt.value = f.family;
+      opt.label = `${f.family} (${f.file})`;
+      dl.appendChild(opt);
+    }
+  }
 }
 
 async function init() {
@@ -1523,7 +2053,7 @@ async function init() {
       $("saveBtn").textContent = "保存(导出 JSON)";
     }
     workingConfig = deepClone(schema.config || {});
-    syncWorkingRulesFromSchema();
+    syncWorkingExtrasFromSchema();
     $("cfgPath").textContent = schema.config_path || "config/config.json";
     renderNav();
     renderMain();

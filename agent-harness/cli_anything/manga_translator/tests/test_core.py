@@ -3485,6 +3485,38 @@ def test_config_ui_rules_load_save_and_regex_validation(tmp_path: Path) -> None:
         )
 
 
+def test_config_ui_aux_files_glossaries_and_fonts(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.config_ui import (
+        build_config_ui_schema,
+        delete_ui_glossary,
+        load_aux_files,
+        load_ui_glossaries,
+        save_aux_file,
+        save_ui_glossary,
+    )
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config").mkdir(parents=True)
+
+    # Aux JSON validation + save
+    save_aux_file("filter_list.json", '{"contains": ["ad"], "exact": []}', repo_root=fake_repo)
+    aux = load_aux_files(repo_root=fake_repo)
+    assert '"ad"' in aux["filter_list.json"]["content"]
+    with pytest.raises(ValueError):
+        save_aux_file("filter_list.json", "[1, 2, 3]", repo_root=fake_repo)
+
+    # Glossary save + list + delete
+    save_ui_glossary("demo", "Person:\n  - original: A\n    translation: B\n", repo_root=fake_repo)
+    gl = load_ui_glossaries(repo_root=fake_repo)
+    assert len(gl) == 1 and gl[0]["name"] == "demo.yaml"
+    schema = build_config_ui_schema(repo_root=fake_repo)
+    assert any(s["id"] == "aux_files" for s in schema["sections"])
+    assert any(s["id"] == "glossaries" for s in schema["sections"])
+    assert delete_ui_glossary("demo.yaml", repo_root=fake_repo) is True
+    assert load_ui_glossaries(repo_root=fake_repo) == []
+
+
+
 
 
 
