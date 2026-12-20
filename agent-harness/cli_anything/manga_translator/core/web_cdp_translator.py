@@ -856,6 +856,15 @@ async def _run_cdp_interaction(
                         details={"site": site_key, "url": current_url},
                     )
                 if last_seen_text and last_seen_text.lower() not in _THINKING_PLACEHOLDERS:
+                    if (expect_end_marker and "<<<TRANSLATIONS_END>>>" not in last_seen_text) or (
+                        last_seen_text.count("```") % 2 == 1
+                    ):
+                        raise WebCdpError(
+                            f"CDP response incomplete after {effective_timeout:g}s on '{site_key}' (missing end marker or unclosed fence).",
+                            exit_code=5,
+                            error="cdp_incomplete",
+                            details={"site": site_key, "url": current_url, "partial_len": len(last_seen_text)},
+                        )
                     final_text = last_seen_text
                 else:
                     raise WebCdpError(

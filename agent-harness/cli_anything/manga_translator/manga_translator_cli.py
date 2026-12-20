@@ -243,8 +243,9 @@ def _handle_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
             payload = {
                 "ok": False,
                 "error": exc.error,
-                "detail": str(exc),
+                "message": str(exc),
                 "exit_code": exc.exit_code,
+                "details": exc.details,
             }
             if json_mode:
                 click.echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))

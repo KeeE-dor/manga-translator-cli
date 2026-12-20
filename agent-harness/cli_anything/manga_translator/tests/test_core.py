@@ -4393,6 +4393,142 @@ def test_cdp_review_fixes(tmp_path: Path, monkeypatch: Any) -> None:
     assert meta["provider"] == "cdp"
 
 
+def test_cdp_incomplete_and_cli_error_message(monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+    import click
+    from click.testing import CliRunner
+    from cli_anything.manga_translator import manga_translator_cli as cli_mod
+    from cli_anything.manga_translator.core import web_cdp_translator as cdp_mod
+
+    class _FakeWsStatic:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        async def __aenter__(self) -> "_FakeWsStatic":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self._last_id = msg["id"]
+            self._last_method = msg["method"]
+            self._last_params = msg.get("params") or {}
+
+        async def recv(self) -> str:
+            if self._last_method == "Runtime.evaluate":
+                expr = str(self._last_params.get("expression") or "")
+                if "stopSels" in expr:
+                    val: Any = {"generating": False, "count": 1, "text": self._text, "url": "https://gemini.google.com/app/inc"}
+                elif "lastText" in expr:
+                    val = {"count": 0, "lastText": ""}
+                elif "send_js" in expr or "btn.click" in expr or "focus" in expr:
+                    val = True
+                elif "v.length" in expr:
+                    val = 100
+                elif "window.location.href" in expr:
+                    val = "https://gemini.google.com/app"
+                else:
+                    val = "ok"
+                return json.dumps({"id": self._last_id, "result": {"result": {"value": val}}})
+            return json.dumps({"id": self._last_id, "result": {}})
+
+    fake_ws_mod = types.ModuleType("websockets")
+    fake_now = [0.0]
+
+    def _adv_monotonic() -> float:
+        return fake_now[0]
+
+    async def _fast_sleep(sec: float) -> None:
+        fake_now[0] += float(sec)
+
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+
+    # 1. Missing <<<TRANSLATIONS_END>>> at timeout raises cdp_incomplete (exit_code=5)
+    partial_no_end = "<<<TRANSLATIONS_START>>>\n# PAGE 0\n0\t你好"
+    fake_ws_mod.connect = lambda *a, **kw: _FakeWsStatic(partial_no_end)
+    fake_now[0] = 0.0
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=_adv_monotonic),
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_fast_sleep),
+        pytest.raises(cdp_mod.WebCdpError) as exc_no_end,
+    ):
+        asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "Output between <<<TRANSLATIONS_START>>> and <<<TRANSLATIONS_END>>>",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=2,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert exc_no_end.value.error == "cdp_incomplete"
+    assert exc_no_end.value.exit_code == 5
+    assert exc_no_end.value.details["partial_len"] == len(partial_no_end)
+
+    # 2. Unclosed code fence at timeout raises cdp_incomplete (exit_code=5)
+    partial_unclosed_fence = "```text\n# PAGE 0\n0\t你好"
+    fake_ws_mod.connect = lambda *a, **kw: _FakeWsStatic(partial_unclosed_fence)
+    fake_now[0] = 0.0
+    with (
+        patch.object(cdp_mod.time, "monotonic", side_effect=_adv_monotonic),
+        patch.object(cdp_mod.asyncio, "sleep", side_effect=_fast_sleep),
+        pytest.raises(cdp_mod.WebCdpError) as exc_fence,
+    ):
+        asyncio.run(
+            cdp_mod._run_cdp_interaction(
+                "ws://127.0.0.1:9333/devtools/page/1",
+                "translate please",
+                site_key="gemini",
+                profile=cdp_mod.load_cdp_site_profile("gemini"),
+                timeout_sec=2,
+                continue_chat=True,
+                delete_old_chat_url=None,
+                attach_files=None,
+            )
+        )
+    assert exc_fence.value.error == "cdp_incomplete"
+    assert exc_fence.value.exit_code == 5
+    assert exc_fence.value.details["partial_len"] == len(partial_unclosed_fence)
+
+    # 3. _handle_errors formats WebCdpError JSON with "message" (not "detail") and "details"
+    @click.group()
+    @click.pass_context
+    def _dummy_cli(ctx: click.Context) -> None:
+        st = cli_mod._CliState()
+        st.json_mode = True
+        st.repl_mode = False
+        ctx.obj = st
+
+    @_dummy_cli.command("boom")
+    @cli_mod._handle_errors
+    def _boom() -> None:
+        raise cdp_mod.WebCdpError(
+            "incomplete reply",
+            exit_code=5,
+            error="cdp_incomplete",
+            details={"site": "gemini", "partial_len": 12},
+        )
+
+    res = CliRunner().invoke(_dummy_cli, ["boom"])
+    assert res.exit_code == 5, res.output
+    payload = json.loads(res.output)
+    assert payload == {
+        "ok": False,
+        "error": "cdp_incomplete",
+        "message": "incomplete reply",
+        "exit_code": 5,
+        "details": {"site": "gemini", "partial_len": 12},
+    }
+    assert "detail" not in payload
+
+
 
 
 
