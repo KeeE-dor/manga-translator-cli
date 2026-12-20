@@ -632,6 +632,19 @@ def format_compact_tsv(
     return "\n".join(lines)
 
 
+def _extract_region_line_count(reg: dict[str, Any]) -> int:
+    """Prefer ``estimated_line_count`` (accurate for single-box OCR/detectors like koharu/hayai)."""
+    est = reg.get("estimated_line_count")
+    try:
+        est_int = int(est) if est is not None and not isinstance(est, bool) else 0
+    except (TypeError, ValueError):
+        est_int = 0
+    if est_int >= 1:
+        return est_int
+    reg_lines = reg.get("lines")
+    return len(reg_lines) if isinstance(reg_lines, list) and reg_lines else 1
+
+
 def _read_page_json(json_path: Path) -> tuple[dict[str, Any], str, dict[str, Any], list[dict[str, Any]]]:
     """Load a page ``*_translations.json`` file returning root, image_key, entry, and regions."""
     with open(json_path, "r", encoding="utf-8") as handle:
@@ -735,8 +748,7 @@ def export_manifest(
             norm = _normalize_source_text(src_text)
             counts[norm] = counts.get(norm, 0) + 1
             first_sample.setdefault(norm, src_text.strip())
-            reg_lines = reg.get("lines")
-            lc = len(reg_lines) if isinstance(reg_lines, list) and reg_lines else 1
+            lc = _extract_region_line_count(reg)
             first_lines.setdefault(norm, lc)
 
         dedup_counter = 0
@@ -755,8 +767,7 @@ def export_manifest(
     dedup_saved_regions = 0
     for page_idx, region_id, src_text, reg in candidates:
         norm = _normalize_source_text(src_text)
-        reg_lines = reg.get("lines")
-        lc = len(reg_lines) if isinstance(reg_lines, list) and reg_lines else 1
+        lc = _extract_region_line_count(reg)
         if dedup and norm in norm_to_did:
             did = norm_to_did[norm]
             dedup_map[did].append([page_idx, region_id])
