@@ -3858,6 +3858,122 @@ def test_gemlatch_transient_tool_error_retries_whole_batch_in_fresh_chat(tmp_pat
     assert res["patch"]["pages"][1][1] == {"translation": "晚安"}
 
 
+def test_via_cdp_exclusivity_health_and_concurrent_pipeline(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.cli_config import validate_cli_mode_exclusivity
+    from cli_anything.manga_translator.core.web_cdp_translator import (
+        check_cdp_health,
+        detect_site_from_url,
+        load_cdp_site_profile,
+    )
+
+    assert validate_cli_mode_exclusivity(
+        via="cdp", self_translate=False, via_from_cli=True, self_translate_from_cli=False
+    ) == ("cdp", False)
+    with pytest.raises(ValueError):
+        validate_cli_mode_exclusivity(
+            via="cdp", self_translate=True, via_from_cli=True, self_translate_from_cli=True
+        )
+
+    assert detect_site_from_url("https://gemini.google.com/app/abc") == "gemini"
+    assert detect_site_from_url("https://chat.deepseek.com/a/chat") == "deepseek"
+    assert detect_site_from_url("https://chatgpt.com/c/123") == "chatgpt"
+    assert "input_selectors" in load_cdp_site_profile("gemini")
+
+    # Mock check_cdp_health
+    def _fake_fetch(url: str, timeout_sec: float = 5.0, method: str = "GET") -> Any:
+        if url.endswith("/json/version"):
+            return {"Browser": "Edg/132.0", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/browser/1"}
+        return [
+            {"type": "page", "title": "Google Gemini", "url": "https://gemini.google.com/app/test"},
+            {"type": "page", "title": "New Tab", "url": "edge://newtab"},
+        ]
+
+    with patch("cli_anything.manga_translator.core.web_cdp_translator._fetch_cdp_json", side_effect=_fake_fetch):
+        health = check_cdp_health(cdp_port=9333, site="gemini")
+    assert health["ok"] is True
+    assert health["total_tabs"] == 2
+    assert health["detected_sites"] == ["gemini"]
+    assert len(health["matched_tabs"]) == 1
+
+    # CLI check-cdp smoke test
+    runner = CliRunner()
+    with patch("cli_anything.manga_translator.core.web_cdp_translator.check_cdp_health", return_value=health):
+        cli_res = runner.invoke(cli_mod.cli, ["--json", "translate", "check-cdp", "--cdp-port", "9333"])
+    assert cli_res.exit_code == 0, cli_res.output
+    assert json.loads(cli_res.output)["ok"] is True
+
+    # End-to-end concurrent pipeline via="cdp" must NOT call check_gemlatch_health or find_gemlatch_binary
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+    cdp_calls: list[dict[str, Any]] = []
+
+    def _fake_cdp_invoke(task_text: str, **kwargs: Any) -> dict[str, Any]:
+        cdp_calls.append({"task_text": task_text, **kwargs})
+        if len(cdp_calls) == 1:
+            return {
+                "summary": "I cannot fulfill this request due to safety policy.",
+                "chat_url": "https://gemini.google.com/app/cdp-old",
+                "ui_mode": "cdp_direct",
+            }
+        return {
+            "summary": (
+                "<<<TRANSLATIONS_START>>>\n"
+                "#P0\n"
+                "0\t早上好\n"
+                "1\t你好\n"
+                "2\t第一行[BR]第二行\n"
+                "#P1\n"
+                "0\t早上好\n"
+                "1\t晚安\n"
+                "<<<TRANSLATIONS_END>>>"
+            ),
+            "chat_url": "https://gemini.google.com/app/cdp-new",
+            "ui_mode": "cdp_direct",
+        }
+
+    class _DummyWorker:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.log_file = ""
+
+        def __enter__(self) -> "_DummyWorker":
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self.close()
+
+        def run_stage(self, stage: str, image_paths: list[str], **kw: Any) -> dict[str, Any]:
+            return {"ok": True, "items": [{"image_path": p, "ok": True, "output_path": p} for p in image_paths]}
+
+        def close(self) -> None:
+            pass
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", side_effect=AssertionError("must not call gemlatch health")),
+        patch.object(export_mod, "find_gemlatch_binary", side_effect=AssertionError("must not look up gemlatch binary")),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            via="cdp",
+            cdp_port=9333,
+            cdp_site="gemini",
+            batch_pages=5,
+            inpaint=False,
+            no_render=True,
+            delete_old_chat=True,
+            worker_factory=_DummyWorker,
+            invoke_gemlatch_fn=_fake_cdp_invoke,
+        )
+
+    assert res["ok"] is True
+    assert len(cdp_calls) == 2
+    assert cdp_calls[1]["continue_chat"] is False
+    assert cdp_calls[1]["delete_old_chat_url"] == "https://gemini.google.com/app/cdp-old"
+    e0 = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    e1 = next(iter(json.loads(j1.read_text(encoding="utf-8")).values()))
+    assert e0["regions"][0]["translation"] == "早上好"
+    assert e1["regions"][1]["translation"] == "晚安"
+
+
+
 
 
 

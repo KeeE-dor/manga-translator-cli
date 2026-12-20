@@ -169,6 +169,8 @@
     "api_model": null,
     "api_base": null,
     "log_detail": "full",
-    "log_readable": true
+    "log_readable": true,
+    "cdp_site": "auto",
+    "cdp_url": null
   }
 }

@@ -287,6 +287,8 @@ def run_concurrent_pipeline(
     no_render: bool = False,
     pages_spec: Optional[str] = None,
     cdp_port: int = 9333,
+    cdp_site: str = "auto",
+    cdp_url: Optional[str] = None,
     port: int = 3006,
     mention: str = "Gemlatch",
     web_model: Optional[str] = None,
@@ -319,8 +321,8 @@ def run_concurrent_pipeline(
 ) -> dict[str, Any]:
     """Run page-level concurrent Extract <-> Translate <-> Render pipeline."""
     norm_via = str(via or "gemlatch").strip().lower()
-    if norm_via not in {"gemlatch", "api"}:
-        raise ValueError(f"Unsupported concurrent pipeline mode '{via}'. Expected gemlatch or api.")
+    if norm_via not in {"gemlatch", "cdp", "api"}:
+        raise ValueError(f"Unsupported concurrent pipeline mode '{via}'. Expected gemlatch, cdp, or api.")
 
     api_settings: Any = None
     if norm_via == "api":
@@ -376,6 +378,47 @@ def run_concurrent_pipeline(
                 ) from exc
 
         invoke_fn = _invoke_api_adapter
+    elif norm_via == "cdp":
+        from cli_anything.manga_translator.core.web_cdp_translator import (
+            WebCdpError,
+            check_cdp_health,
+            invoke_web_cdp,
+        )
+
+        if invoke_gemlatch_fn is None:
+            cdp_health = check_cdp_health(cdp_port=cdp_port, cdp_url=cdp_url, site=cdp_site)
+            if not cdp_health.get("ok"):
+                raise GemlatchError(
+                    f"CDP endpoint not reachable at {cdp_health.get('url')}. "
+                    f"Start Chromium/Edge with --remote-debugging-port={cdp_port}.",
+                    exit_code=12,
+                    error="cdp_unreachable",
+                    details=cdp_health,
+                )
+        binary = ""
+        _cdp_caller = invoke_gemlatch_fn or invoke_web_cdp
+
+        def _invoke_cdp_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
+            try:
+                return _cdp_caller(
+                    _task_text,
+                    cdp_port=int(kwargs.get("cdp_port") or cdp_port),
+                    cdp_url=cdp_url,
+                    cdp_site=cdp_site,
+                    attach_files=kwargs.get("attach_files"),
+                    timeout_sec=int(kwargs.get("timeout_sec") or gemlatch_timeout_sec or 240),
+                    continue_chat=bool(kwargs.get("continue_chat", False)),
+                    delete_old_chat_url=kwargs.get("delete_old_chat_url"),
+                )
+            except WebCdpError as exc:
+                raise GemlatchError(
+                    str(exc),
+                    exit_code=exc.exit_code,
+                    error=exc.error,
+                    details=exc.details,
+                ) from exc
+
+        invoke_fn = _invoke_cdp_adapter
     else:
         health = check_gemlatch_health(port=port)
         if not health.get("ok"):
@@ -627,7 +670,7 @@ def run_concurrent_pipeline(
                         retry_task = f"{ctx_block_fb}\n\n{retry_task}"
             real_send_count_ref[0] += 1
             old_url = active_chat_url_ref[0]
-            if invoke_fn is _invoke_gemlatch and delete_old_chat and old_url:
+            if (invoke_fn is _invoke_gemlatch or norm_via == "cdp") and delete_old_chat and old_url:
                 retry_kwargs["delete_old_chat_url"] = old_url
             req_log_fb: dict[str, Any] = {
                 "event": "page_translate_request",
@@ -1143,7 +1186,7 @@ def run_concurrent_pipeline(
                             br_ctx_block = format_prev_context_block(ctx_turns)
                             if br_ctx_block:
                                 batch_retry_task = f"{br_ctx_block}\n\n{batch_retry_task}"
-                    if invoke_fn is _invoke_gemlatch and delete_old_chat and active_chat_url_ref[0]:
+                    if (invoke_fn is _invoke_gemlatch or norm_via == "cdp") and delete_old_chat and active_chat_url_ref[0]:
                         batch_retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
                     req_log_br: dict[str, Any] = {
                         "event": "page_translate_request",
@@ -1369,7 +1412,7 @@ def run_concurrent_pipeline(
                                 "attach_files": None,
                                 **retry_extra_kwargs,
                             }
-                            if invoke_fn is _invoke_gemlatch and delete_old_chat and active_chat_url_ref[0]:
+                            if (invoke_fn is _invoke_gemlatch or norm_via == "cdp") and delete_old_chat and active_chat_url_ref[0]:
                                 retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
                             req_log_r: dict[str, Any] = {
                                 "event": "page_translate_request",
@@ -1865,6 +1908,8 @@ def run_pipeline(
     no_render: bool = False,
     pages_spec: Optional[str] = None,
     cdp_port: int = 9333,
+    cdp_site: str = "auto",
+    cdp_url: Optional[str] = None,
     port: int = 3006,
     mention: str = "Gemlatch",
     web_model: Optional[str] = None,
@@ -1895,9 +1940,9 @@ def run_pipeline(
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
-    if mode not in {"gemlatch", "agent", "api", "cmd", "builtin"}:
+    if mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
         raise ValueError(
-            f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, agent, api, cmd, or builtin."
+            f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, cdp, agent, api, cmd, or builtin."
         )
 
     effective_project = project
@@ -1935,7 +1980,7 @@ def run_pipeline(
             context_size=context_size,
         )
 
-    if mode in {"gemlatch", "api"} and concurrent:
+    if mode in {"gemlatch", "cdp", "api"} and concurrent:
         return run_concurrent_pipeline(
             effective_project,
             target_lang=target_lang,
@@ -1947,6 +1992,8 @@ def run_pipeline(
             no_render=no_render,
             pages_spec=pages_spec,
             cdp_port=cdp_port,
+            cdp_site=cdp_site,
+            cdp_url=cdp_url,
             port=port,
             mention=mention,
             web_model=web_model,
@@ -2142,6 +2189,44 @@ def run_pipeline(
 
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
         summary["stages"]["apply"] = apply_res
+    elif mode == "cdp":
+        return run_concurrent_pipeline(
+            effective_project,
+            target_lang=target_lang,
+            prompt_file=prompt_file,
+            batch_regions=batch_regions,
+            preset=preset,
+            output_dir=output_dir,
+            inpaint=inpaint,
+            no_render=no_render,
+            pages_spec=pages_spec,
+            cdp_port=cdp_port,
+            cdp_site=cdp_site,
+            cdp_url=cdp_url,
+            port=port,
+            mention=mention,
+            web_model=web_model,
+            ui_mode=ui_mode,
+            gemlatch_bin=gemlatch_bin,
+            max_retries=max_retries,
+            timeout_sec=timeout_sec,
+            gemlatch_timeout_sec=gemlatch_timeout_sec,
+            overwrite=overwrite,
+            prompt_refresh_every=prompt_refresh_every,
+            skip_on_refusal=skip_on_refusal,
+            semantic_linebreak=semantic_linebreak,
+            multimodal=multimodal,
+            multimodal_max_size=multimodal_max_size,
+            delete_old_chat=delete_old_chat,
+            batch_pages=batch_pages,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
+            via="cdp",
+            context_size=context_size,
+            config_overrides=config_overrides,
+        )
     else:
         trans_res = translate_via_gemlatch(
             project,

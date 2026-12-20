@@ -46,6 +46,8 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "render": True,
     "port": 3006,
     "cdp_port": 9333,
+    "cdp_site": "auto",
+    "cdp_url": None,
     "mention": "Gemlatch",
     "web_model": None,
     "ui_mode": None,
@@ -162,23 +164,24 @@ def validate_cli_mode_exclusivity(
         ValueError: When Agent self-translation and GemLatch outsourcing are requested together.
     """
     norm_via = str(via or "gemlatch").strip().lower()
-    if norm_via not in {"agent", "gemlatch", "api", "cmd", "builtin"}:
+    if norm_via not in {"agent", "gemlatch", "cdp", "api", "cmd", "builtin"}:
         raise ValueError(
-            f"Unsupported --via mode '{via}'. Expected agent, gemlatch, api, cmd, or builtin."
+            f"Unsupported --via mode '{via}'. Expected agent, gemlatch, cdp, api, cmd, or builtin."
         )
     explicit_gl = list(explicit_gemlatch_opts or [])
 
-    if norm_via == "api":
+    if norm_via in {"api", "cdp"}:
+        mode_label = "Direct API mode (--via api)" if norm_via == "api" else "Direct CDP mode (--via cdp)"
         if self_translate and (self_translate_from_cli or not via_from_cli):
             raise ValueError(
-                "--self-translate / self_translate=true cannot be combined with --via api; direct API mode and Agent self-translation are mutually exclusive."
+                f"--self-translate / self_translate=true cannot be combined with --via {norm_via}; {mode_label} and Agent self-translation are mutually exclusive."
             )
-        if explicit_gl:
+        if norm_via == "api" and explicit_gl:
             flags = ", ".join(f"--{k.replace('_', '-')}" for k in sorted(explicit_gl))
             raise ValueError(
                 f"Direct API mode (--via api) is mutually exclusive with GemLatch-only option(s): {flags}."
             )
-        return "api", False
+        return norm_via, False
 
     # Both flags explicitly passed on the command line in conflict
     if via_from_cli and self_translate_from_cli:

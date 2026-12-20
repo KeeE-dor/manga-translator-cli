@@ -32,7 +32,7 @@ from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
 SECTION_LABELS: dict[str, tuple[str, str]] = {
     "quick": ("常用设置", "高频参数一站式调整，日常调参看这里就够了"),
-    "agent_cli": ("CLI 与翻译模式", "控制翻译通道（agent/gemlatch/api）、批次、重试、术语表与端口"),
+    "agent_cli": ("CLI 与翻译模式", "控制翻译通道（agent/gemlatch/cdp/api）、批次、重试、术语表与端口"),
     "detector": ("文本检测 detector", "控制气泡与文字区域检测模型和阈值"),
     "ocr": ("文字识别 ocr", "控制 OCR 模型、混合识别与气泡过滤"),
     "inpainter": ("修复擦除 inpainter", "控制去字修复模型、精度与尺寸"),
@@ -50,7 +50,7 @@ SECTION_LABELS: dict[str, tuple[str, str]] = {
 
 FIELD_META_ZH: dict[str, tuple[str, str]] = {
     # agent_cli
-    "agent_cli.via": ("翻译通道", "唯一翻译模式开关：agent（Agent 自翻）、gemlatch（网页 Gemini）、api（直连 API）"),
+    "agent_cli.via": ("翻译通道", "唯一翻译模式开关：agent（Agent 自翻）、gemlatch（网页 Gemini）、cdp（多站点直连 CDP）、api（直连 API）"),
     "agent_cli.concurrent": ("流水线并发", "提取与翻译阶段并发执行"),
     "agent_cli.batch_pages": ("每批页数", "每次翻译批次打包多少页"),
     "agent_cli.batch_regions": ("每批文本块上限", "单批最多包含多少个文本区域"),
@@ -69,6 +69,8 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "agent_cli.render": ("执行嵌字渲染", "流水线是否渲染最终中文图"),
     "agent_cli.port": ("GemLatch 网关端口", "默认 3006"),
     "agent_cli.cdp_port": ("浏览器 CDP 端口", "默认 9333"),
+    "agent_cli.cdp_site": ("CDP 目标站点", "auto（自动探测）、gemini、chatgpt、claude、aistudio、deepseek、qwen"),
+    "agent_cli.cdp_url": ("CDP 端点 URL", "留空默认 http://127.0.0.1:<cdp_port>"),
     "agent_cli.mention": ("GemLatch @Mention", "默认 Gemlatch"),
     "agent_cli.web_model": ("网页端模型", "留空使用网页端当前选中的模型"),
     "agent_cli.ui_mode": ("GemLatch UI 模式", "留空使用默认模式"),
@@ -165,7 +167,8 @@ QUICK_KEYS: tuple[str, ...] = (
 )
 
 CLI_CHOICES: dict[str, list[str]] = {
-    "via": ["agent", "gemlatch", "api"],
+    "via": ["agent", "gemlatch", "cdp", "api"],
+    "cdp_site": ["auto", "gemini", "chatgpt", "claude", "aistudio", "deepseek", "qwen"],
     "preset": list(EXPORT_PRESETS.keys()),
     "log_detail": ["standard", "detailed", "full"],
 }

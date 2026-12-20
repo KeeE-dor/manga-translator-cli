@@ -1016,6 +1016,34 @@ def translate_api_cmd(
     )
 
 
+@translate.command("check-cdp")
+@click.option("--cdp-port", type=int, default=9333, show_default=True, help="Local Chromium/Edge CDP debugging port.")
+@click.option("--cdp-url", default=None, help="Optional full HTTP CDP endpoint URL (overrides --cdp-port).")
+@click.option(
+    "--cdp-site",
+    type=click.Choice(["auto", "gemini", "chatgpt", "claude", "aistudio", "deepseek", "qwen"]),
+    default="auto",
+    show_default=True,
+    help="Target web AI site profile to match.",
+)
+@_PASS_STATE
+@_handle_errors
+def translate_check_cdp(state: _CliState, cdp_port: int, cdp_url: Optional[str], cdp_site: str) -> None:
+    """Check local Chromium/Edge CDP connectivity and detected web AI tabs."""
+    from cli_anything.manga_translator.core.web_cdp_translator import check_cdp_health
+
+    health = check_cdp_health(cdp_port=cdp_port, cdp_url=cdp_url, site=cdp_site)
+    sites = ", ".join(health.get("detected_sites") or []) or "none"
+    msg = (
+        f"CDP reachable at {health.get('url')} ({health.get('browser')}, tabs={health.get('total_tabs')}, sites={sites})."
+        if health.get("ok")
+        else f"CDP unreachable at {health.get('url')}: {health.get('detail', health.get('error'))}"
+    )
+    _emit(state, health, msg)
+    if not health.get("ok"):
+        sys.exit(12)
+
+
 @translate.command("gemlatch")
 @click.option("--pages", "pages_spec", default=None, help="Page subset expression.")
 @click.option("--target-lang", default="CHS", show_default=True)
@@ -1518,7 +1546,7 @@ def pipeline() -> None:
 
 @pipeline.command("run")
 @click.argument("inputs", nargs=-1, required=False)
-@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "agent", "api", "cmd", "builtin"]), default="gemlatch", show_default=True)
+@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "cdp", "agent", "api", "cmd", "builtin"]), default="gemlatch", show_default=True)
 @click.option("--self-translate/--no-self-translate", default=False, show_default=True, help="Translate directly by the calling AI Agent without GemLatch (mutually exclusive with --via gemlatch / --via api).")
 @click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None, help="Override desktop API provider for --via api (defaults to config/config.json + .env).")
 @click.option("--api-model", default=None, help="Override desktop API model for --via api.")
@@ -1535,6 +1563,14 @@ def pipeline() -> None:
 @click.option("--pages", "pages_spec", default=None)
 @click.option("--port", type=int, default=3006, show_default=True)
 @click.option("--cdp-port", type=int, default=9333, show_default=True)
+@click.option(
+    "--cdp-site",
+    type=click.Choice(["auto", "gemini", "chatgpt", "claude", "aistudio", "deepseek", "qwen"]),
+    default="auto",
+    show_default=True,
+    help="Target web AI site profile for --via cdp.",
+)
+@click.option("--cdp-url", default=None, help="Optional full HTTP CDP endpoint URL for --via cdp.")
 @click.option("--mention", default="Gemlatch", show_default=True)
 @click.option("--web-model", default=None)
 @click.option("--ui-mode", default=None)
@@ -1579,6 +1615,8 @@ def pipeline_run(
     pages_spec: Optional[str],
     port: int,
     cdp_port: int,
+    cdp_site: str,
+    cdp_url: Optional[str],
     mention: str,
     web_model: Optional[str],
     ui_mode: Optional[str],
@@ -1655,6 +1693,8 @@ def pipeline_run(
     concurrent = bool(_pick("concurrent", concurrent))
     port = int(_pick("port", port))
     cdp_port = int(_pick("cdp_port", cdp_port))
+    cdp_site = str(_pick("cdp_site", cdp_site))
+    cdp_url = _pick("cdp_url", cdp_url)
     mention = str(_pick("mention", mention))
     web_model = _pick("web_model", web_model)
     ui_mode = _pick("ui_mode", ui_mode)
@@ -1695,6 +1735,8 @@ def pipeline_run(
         no_render=not render_enabled,
         pages_spec=pages_spec,
         cdp_port=cdp_port,
+        cdp_site=cdp_site,
+        cdp_url=cdp_url,
         port=port,
         mention=mention,
         web_model=web_model,
