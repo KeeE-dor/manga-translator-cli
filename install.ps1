@@ -133,9 +133,20 @@ if (-not $CliOnly -and -not $SkipTorch) {
 # 3. Install project & CLI dependencies
 Write-Step "3/5 Installing project dependencies and manga-translator-cli"
 if (-not $CliOnly) {
-    $ReqFile = Join-Path $RepoRoot "requirements.txt"
-    if (Test-Path -LiteralPath $ReqFile) {
-        Invoke-Checked $PythonExe (@("-m", "pip", "install", "-r", $ReqFile) + $PipIndexArgs)
+    $PyProjectFile = Join-Path $RepoRoot "pyproject.toml"
+    if (Test-Path -LiteralPath $PyProjectFile) {
+        $DepScript = @'
+import sys, tomllib
+from pathlib import Path
+data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+deps = data.get("project", {}).get("dependencies", [])
+for d in deps:
+    print(d)
+'@
+        $DepLines = & $PythonExe -c $DepScript $PyProjectFile
+        if ($LASTEXITCODE -eq 0 -and $DepLines.Count -gt 0) {
+            Invoke-Checked $PythonExe (@("-m", "pip", "install") + $DepLines + $PipIndexArgs)
+        }
     }
 } else {
     Invoke-Checked $PythonExe (@("-m", "pip", "install", "pyyaml", "pillow", "numpy", "opencv-python-headless") + $PipIndexArgs)
@@ -144,16 +155,8 @@ if (-not $CliOnly) {
 $HarnessDir = Join-Path $RepoRoot "agent-harness"
 Invoke-Checked $PythonExe (@("-m", "pip", "install", "-e", $HarnessDir) + $PipIndexArgs)
 
-# 4. Initialize config/cli_config.json and config/config.json without overwriting existing configs
-Write-Step "4/5 Initializing CLI & engine configuration"
-$CliCfg = Join-Path $RepoRoot "config\cli_config.json"
-$CliExample = Join-Path $RepoRoot "config\cli_config.example.json"
-if (-not (Test-Path -LiteralPath $CliCfg) -and (Test-Path -LiteralPath $CliExample)) {
-    Copy-Item -LiteralPath $CliExample -Destination $CliCfg
-    Write-Host "Created $CliCfg from cli_config.example.json." -ForegroundColor Green
-} else {
-    Write-Host "Keeping existing CLI config at $CliCfg."
-}
+# 4. Initialize config/config.json without overwriting existing config
+Write-Step "4/5 Initializing engine & CLI configuration"
 $EngCfg = Join-Path $RepoRoot "config\config.json"
 $EngExample = Join-Path $RepoRoot "config\config-example.json"
 if (-not (Test-Path -LiteralPath $EngCfg) -and (Test-Path -LiteralPath $EngExample)) {

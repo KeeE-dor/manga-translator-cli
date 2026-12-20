@@ -1,4 +1,4 @@
-"""End-to-end tests for manga-translator-ui-cli (synthetic roundtrip, real backend, subprocess)."""
+"""End-to-end tests for manga-translator-cli (synthetic roundtrip, real backend, subprocess)."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def _load_best_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates: list[Path] = []
     try:
         repo = find_repo_root()
-        for sub in ("fonts", "local_plugins/.font_cache"):
+        for sub in ("fonts",):
             folder = repo / sub
             if folder.is_dir():
                 candidates.extend(sorted(folder.glob("*.ttf")))

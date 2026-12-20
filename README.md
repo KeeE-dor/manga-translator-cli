@@ -44,7 +44,7 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --via agent --inpaint -
 manga-translator-cli --json translate check-gemlatch --port 3006
 manga-translator-cli --json pipeline run "D:\manga\ch01" --via gemlatch --inpaint --preset chinese_png
 
-# 3. 切换默认翻译通道（cli_config.json）
+# 3. 切换默认翻译通道（config/config.json -> agent_cli）
 manga-translator-cli --json config cli-set via agent     # 或 gemlatch / api
 
 # 4. 查看与修改全部引擎参数（无需打开桌面端）

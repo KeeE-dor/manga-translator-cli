@@ -282,7 +282,7 @@ foreach ($rel in $configFilesToCopy) {
     }
 }
 
-# Create clean default config.json and cli_config.json from clean git HEAD examples (fallback to disk)
+# Create clean default config.json from clean git HEAD example (fallback to disk)
 $cleanCfgExample = $null
 if (Get-Command git -ErrorAction SilentlyContinue) {
     try {
@@ -300,7 +300,6 @@ if ($cleanCfgExample) {
     Write-Utf8NoBom -Path (Join-Path $stageConfig "config-example.json") -Content $cleanCfgExample
 }
 Copy-Item -LiteralPath (Join-Path $stageConfig "config-example.json") -Destination (Join-Path $stageConfig "config.json") -Force
-Copy-Item -LiteralPath (Join-Path $stageConfig "cli_config.example.json") -Destination (Join-Path $stageConfig "cli_config.json") -Force
 
 # Copy only official dict/ files (no private user prompts)
 $stageDict = Join-Path $StageApp "dict"

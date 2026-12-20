@@ -5,14 +5,14 @@ on:
     branches: [main]
     paths:
       - "agent-harness/**"
-      - "config/cli_config.example.json"
+      - "config/config-example.json"
       - "install.ps1"
       - ".github/workflows/cli-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "agent-harness/**"
-      - "config/cli_config.example.json"
+      - "config/config-example.json"
       - "install.ps1"
       - ".github/workflows/cli-ci.yml"
   workflow_dispatch:

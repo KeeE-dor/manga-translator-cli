@@ -1,17 +1,17 @@
 # MANGA_TRANSLATOR.md — Software Harness SOP
 
-This document defines the software-specific Standard Operating Procedure for `manga-translator-ui-cli`. It extends the core CLI-Anything methodology specified in `HARNESS.md` (not duplicated here).
+This document defines the software-specific Standard Operating Procedure for `manga-translator-cli`. It extends the core CLI-Anything methodology specified in `HARNESS.md` (not duplicated here).
 
 ## 1. Architecture Analysis
 
-`manga-translator-ui-cli` wraps the existing `manga-translator-ui` codebase without modifying any Git-tracked source files and without reimplementing detection, OCR, inpainting, or typesetting logic.
+`manga-translator-cli` wraps the existing `manga-translator-ui` codebase without modifying any Git-tracked source files and without reimplementing detection, OCR, inpainting, or typesetting logic.
 
 ### Core Engine Workflows (`MangaTranslator`)
 - **Extract stage (`template=True, save_text=True, save_mask=True`)**: Runs real detection, OCR, textline merging, and mask refinement via `MangaTranslator.translate_batch(...)`. Persists region geometry, source `text`, and base64-encoded refined mask (`mask_raw`, `mask_is_refined=True`) into `manga_translator_work/json/<stem>_translations.json`, and sets `skip_font_scaling=False` so future rendering executes smart layout.
 - **Inpaint stage (`inpaint_only=True, save_text=True`)**:
   - **Fast path**: When `manga_translator_work/json/<stem>_translations.json` already contains `mask_raw`, the backend subprocess decodes the mask and invokes `MangaTranslator._run_inpainting(...)` plus `_save_inpainted_image(...)` directly—skipping detection and OCR—and writes to `manga_translator_work/inpainted/<stem>_inpainted.<ext>`.
   - **Full path**: Images lacking a project JSON or mask fall back to `MangaTranslator.translate_batch(...)` with `inpaint_only=True`.
-- **Render stage (`load_text=True, save_text=True`)**: Invokes `MangaTranslator.translate_batch(...)` in `load_text` mode using the real Qt offscreen renderer and `local_plugins/custom_enhancements.py`. Reads updated `regions`, `mask_raw`, style overrides, and overlays directly from `*_translations.json`.
+- **Render stage (`load_text=True, save_text=True`)**: Invokes `MangaTranslator.translate_batch(...)` in `load_text` mode using the real Qt offscreen renderer. Reads updated `regions`, `mask_raw`, style overrides, and overlays directly from `*_translations.json`.
 - **Built-in translate stage (`translate_builtin`)**: Runs standard `MangaTranslator.translate_batch(...)` with `save_text=True` for direct API translation inside the engine.
 
 ### Project Data Model (`manga_translator_work/json/<stem>_translations.json`)
@@ -43,7 +43,7 @@ The backend runner loads `local_plugins.custom_enhancements.install_import_hook(
 | Import Translation and Render | `render run --preset chinese_png` |
 | End-to-end automated pipeline | `pipeline run --via gemlatch\|cmd\|builtin` |
 | Undo / redo project edits | `session undo` / `session redo` / `session history` |
-| Interactive terminal shell | `manga-translator-ui-cli` or `repl` |
+| Interactive terminal shell | `manga-translator-cli` or `repl` |
 
 ## 3. Rendering Gap Assessment
 

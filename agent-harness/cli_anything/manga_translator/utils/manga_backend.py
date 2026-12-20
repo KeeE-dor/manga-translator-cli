@@ -139,9 +139,6 @@ def main() -> None:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    enhancements_mod = None
-    prev_chinese_enabled = None
-
     from manga_translator.manga_translator import MangaTranslator
     from manga_translator.utils import Context, load_image, open_pil_image
     from manga_translator.utils.path_manager import (
@@ -181,18 +178,7 @@ def main() -> None:
             effective_chinese = save_to_chinese_dir
             if output_dir and save_to_chinese_dir is None:
                 effective_chinese = False
-            if effective_chinese is None and prev_chinese_enabled is not None:
-                effective_chinese = prev_chinese_enabled
             effective_chinese = bool(effective_chinese)
-
-            chinese_changed = False
-            if enhancements_mod is not None and hasattr(enhancements_mod, "set_save_to_chinese_dir_enabled"):
-                if prev_chinese_enabled is None or effective_chinese != prev_chinese_enabled:
-                    try:
-                        enhancements_mod.set_save_to_chinese_dir_enabled(effective_chinese)
-                        chinese_changed = True
-                    except Exception:
-                        pass
 
             cfg_dict = _load_config_dict(repo_root, config_overrides)
             cli_cfg = cfg_dict.setdefault("cli", {})
@@ -419,12 +405,6 @@ def main() -> None:
                             "error": str(exc),
                         }
 
-            if chinese_changed and enhancements_mod is not None and prev_chinese_enabled is not None:
-                try:
-                    enhancements_mod.set_save_to_chinese_dir_enabled(prev_chinese_enabled)
-                except Exception:
-                    pass
-
             ordered_items = [items_by_path[p] for p in image_paths if p in items_by_path]
             _emit_json(
                 {
@@ -442,11 +422,6 @@ def main() -> None:
             loop.close()
         except Exception:
             pass
-        if enhancements_mod is not None and prev_chinese_enabled is not None:
-            try:
-                enhancements_mod.set_save_to_chinese_dir_enabled(prev_chinese_enabled)
-            except Exception:
-                pass
 
 
 if __name__ == "__main__":
@@ -656,7 +631,7 @@ class PersistentBackendWorker:
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
 _RUNNER_SCRIPT = r'''# -*- coding: utf-8 -*-
-"""Isolated backend stage runner invoked by manga-translator-ui-cli."""
+"""Isolated backend stage runner invoked by manga-translator-cli."""
 
 import asyncio
 import base64
@@ -791,23 +766,12 @@ async def _run_stage(payload: dict) -> dict:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    enhancements_mod = None
-    prev_chinese_enabled = None
-    chinese_state_changed = False
-
     effective_chinese = save_to_chinese_dir
     if output_dir and save_to_chinese_dir is None:
         effective_chinese = False
-    if effective_chinese is None and prev_chinese_enabled is not None:
-        effective_chinese = prev_chinese_enabled
     effective_chinese = bool(effective_chinese)
 
     try:
-        if enhancements_mod is not None and hasattr(enhancements_mod, "set_save_to_chinese_dir_enabled"):
-            if prev_chinese_enabled is not None and effective_chinese != prev_chinese_enabled:
-                enhancements_mod.set_save_to_chinese_dir_enabled(effective_chinese)
-                chinese_state_changed = True
-
         cfg_dict = _load_config_dict(repo_root, config_overrides)
         cli_cfg = cfg_dict.setdefault("cli", {})
         _clear_workflow_flags(cli_cfg)
@@ -1032,11 +996,7 @@ async def _run_stage(payload: dict) -> dict:
             "items": ordered_items,
         }
     finally:
-        if chinese_state_changed and enhancements_mod is not None and prev_chinese_enabled is not None:
-            try:
-                enhancements_mod.set_save_to_chinese_dir_enabled(prev_chinese_enabled)
-            except Exception as restore_exc:
-                logger.warning("Failed to restore save_to_chinese_dir state: %s", restore_exc)
+        pass
 
 
 def main() -> None:
@@ -1083,7 +1043,7 @@ def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str,
 
 
 def _is_repo_root(candidate: Path) -> bool:
-    """Return True when ``candidate`` looks like the manga-translator-ui root."""
+    """Return True when ``candidate`` looks like the manga-translator-cli root."""
     return (candidate / "manga_translator" / "manga_translator.py").is_file()
 
 
@@ -1099,7 +1059,7 @@ def _walk_up_for_repo_root(origin: Path) -> Optional[Path]:
 
 
 def find_repo_root(start_dir: Optional[str] = None) -> Path:
-    """Locate the manga-translator-ui repository root dynamically.
+    """Locate the manga-translator-cli repository root dynamically.
 
     Resolution order:
     1. ``MANGA_TRANSLATOR_HOME`` environment variable.
@@ -1127,7 +1087,7 @@ def find_repo_root(start_dir: Optional[str] = None) -> Path:
             return found
 
     raise RuntimeError(
-        "Unable to locate manga-translator-ui repository root. "
+        "Unable to locate manga-translator-cli repository root. "
         "Set MANGA_TRANSLATOR_HOME or run from inside the repository."
     )
 
@@ -1337,7 +1297,7 @@ def run_backend_stage(
         image_paths: Ordered list of input image paths.
         config_overrides: Nested dictionary recursively merged into ``config/config.json``.
         output_dir: Explicit destination directory for rendered images.
-        save_to_chinese_dir: Override for the ``local_plugins`` Chinese subfolder switch.
+        save_to_chinese_dir: Save rendered images into a ``Chinese/`` subfolder next to source images.
         overwrite: Overwrite existing output artifacts when True.
         output_format: Optional output format extension override (e.g. ``"png"``, ``"webp"``).
         timeout_sec: Maximum wall-clock runtime in seconds.

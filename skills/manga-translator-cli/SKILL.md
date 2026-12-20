@@ -71,7 +71,7 @@ manga-translator-cli --json pipeline run "<dir>" --via agent \
   --mask-dilation-offset 20 --set detector.yolo_obb_conf=0.35
 ```
 
-Global CLI preferences live in `config/cli_config.json` (falling back to `config/cli_config.example.json`):
+Global CLI preferences live in `config/config.json` under `agent_cli` (falling back to `config/config-example.json`):
 - `manga-translator-cli --json config cli-show`
 - `manga-translator-cli --json config cli-set via agent` (or `gemlatch` / `api`)
 
@@ -100,7 +100,7 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 | Group | Key Commands | Purpose |
 | --- | --- | --- |
 | `project` | `new`, `open`, `save`, `info`, `status`, `profiles` | Manage project files (natural sort, auto-skips `Chinese/` & `manga_translator_work/`) |
-| `config` | `show`, `set`, `unset`, `cli-show`, `cli-set`, `cli-reset`, `list-params`, `engine-show`, `engine-set`, `engine-reset` | Manage project overrides, global CLI prefs (`cli_config.json`), and full engine params (`config.json`) |
+| `config` | `show`, `set`, `unset`, `cli-show`, `cli-set`, `cli-reset`, `list-params`, `engine-show`, `engine-set`, `engine-reset` | Manage project overrides, global CLI prefs (`config.json` `agent_cli`), and full engine params (`config.json`) |
 | `extract` | `run [INPUTS...] [ENGINE FLAGS] [--set KEY=VALUE]` | Run detection, OCR, and mask extraction |
 | `text` | `export`, `apply`, `qa` | Panel-aware Compact TSV export/apply and zero-cost local QA |
 | `glossary` | `list`, `show <name>`, `delete <name>` | Manage standalone glossary YAML files under `dict/glossaries/` |
