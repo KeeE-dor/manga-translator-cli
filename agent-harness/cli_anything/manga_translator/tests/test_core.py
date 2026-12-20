@@ -1656,22 +1656,41 @@ def test_cli_config_dual_defaults_and_exclusivity(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     cfg_dir = repo_root / "config"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "cli_config.example.json").write_text(
-        json.dumps({"via": "agent", "self_translate": True, "batch_pages": 5}),
+    (cfg_dir / "config-example.json").write_text(
+        json.dumps({"agent_cli": {"via": "agent", "self_translate": True, "batch_pages": 5}}),
         encoding="utf-8",
     )
 
-    # Without user cli_config.json -> GitHub example defaults to via=agent
+    # Without user config.json -> example defaults to via=agent
     cfg_github = load_cli_config(repo_root)
     assert cfg_github["via"] == "agent"
     assert cfg_github["self_translate"] is True
 
-    # With local cli_config.json -> user defaults override example
+    # With local config.json -> agent_cli overrides example
     save_cli_config({"via": "gemlatch", "self_translate": False, "batch_pages": 7}, repo_root)
     cfg_local = load_cli_config(repo_root)
     assert cfg_local["via"] == "gemlatch"
     assert cfg_local["self_translate"] is False
     assert cfg_local["batch_pages"] == 7
+
+    # Legacy cli_config.json fallback read
+    legacy_root = tmp_path / "legacy_repo"
+    (legacy_root / "config").mkdir(parents=True)
+    (legacy_root / "config" / "cli_config.json").write_text(
+        json.dumps({"via": "api", "self_translate": False, "batch_pages": 9}),
+        encoding="utf-8",
+    )
+    cfg_legacy = load_cli_config(legacy_root)
+    assert cfg_legacy["via"] == "api"
+    assert cfg_legacy["batch_pages"] == 9
+
+    # save_engine_config preserves agent_cli and save_cli_config preserves engine sections
+    from cli_anything.manga_translator.core.engine_params import load_engine_config, save_engine_config
+
+    save_engine_config({"force_simple_sort": True}, repo_root)
+    assert load_cli_config(repo_root)["via"] == "gemlatch"
+    assert load_engine_config(repo_root)["force_simple_sort"] is True
+    assert "agent_cli" not in load_engine_config(repo_root)
 
     # Mutual exclusion checks
     with pytest.raises(ValueError, match="mutually exclusive"):
@@ -1809,8 +1828,8 @@ def test_agent_self_translate_batch_missing_glossary_and_render(tmp_path: Path) 
 def test_cli_config_commands(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     (repo_root / "config").mkdir(parents=True)
-    (repo_root / "config" / "cli_config.example.json").write_text(
-        json.dumps({"via": "agent", "self_translate": True, "batch_pages": 5}),
+    (repo_root / "config" / "config-example.json").write_text(
+        json.dumps({"agent_cli": {"via": "agent", "self_translate": True, "batch_pages": 5}}),
         encoding="utf-8",
     )
     runner = CliRunner()
@@ -3152,8 +3171,8 @@ def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
     (fake_repo / "manga_translator").mkdir(parents=True)
     (fake_repo / "config").mkdir(parents=True)
     (fake_repo / "agent-harness").mkdir(parents=True)
-    (fake_repo / "config" / "cli_config.example.json").write_text(
-        json.dumps({"via": "agent", "self_translate": True}), encoding="utf-8"
+    (fake_repo / "config" / "config-example.json").write_text(
+        json.dumps({"agent_cli": {"via": "agent", "self_translate": True}}), encoding="utf-8"
     )
     doc = run_doctor(repo_root=fake_repo, check_api=False, check_gemlatch=False)
     assert doc["ok"] is True

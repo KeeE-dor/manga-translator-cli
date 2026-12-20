@@ -492,6 +492,8 @@ class OcrConfig(BaseModel):
     """Custom prompt for API OCR backends such as OpenAI OCR and Gemini OCR."""
 
 class Config(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     # General
     render: RenderConfig = RenderConfig()
     """render configs"""

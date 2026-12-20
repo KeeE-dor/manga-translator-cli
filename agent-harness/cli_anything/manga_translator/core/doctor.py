@@ -68,8 +68,8 @@ def _check_repo_root(repo_root: Optional[Path] = None) -> tuple[dict[str, Any], 
             _make_check(
                 "repo_root",
                 "error",
-                f"Failed to locate manga-translator-ui repository root: {exc}",
-                fix_hint="Run inside the manga-translator-ui directory or set MANGA_TRANSLATOR_HOME.",
+                f"Failed to locate manga-translator-cli repository root: {exc}",
+                fix_hint="Run inside the manga-translator-cli directory or set MANGA_TRANSLATOR_HOME.",
             ),
             None,
         )
@@ -186,13 +186,14 @@ def _check_configs(root: Optional[Path]) -> tuple[dict[str, Any], dict[str, Any]
             {},
         )
     cli_cfg_path, example_path = get_cli_config_paths(repo_root=root)
-    desktop_cfg_path = root / "config" / "config.json"
+    engine_cfg_path = root / "config" / "config.json"
     details: dict[str, Any] = {
+        "config_path": str(engine_cfg_path),
+        "config_exists": engine_cfg_path.is_file(),
+        "config_example_exists": example_path.is_file(),
         "cli_config_path": str(cli_cfg_path),
         "cli_config_exists": cli_cfg_path.is_file(),
         "cli_config_example_exists": example_path.is_file(),
-        "desktop_config_path": str(desktop_cfg_path),
-        "desktop_config_exists": desktop_cfg_path.is_file(),
     }
     try:
         cli_cfg = load_cli_config(repo_root=root)
@@ -211,29 +212,29 @@ def _check_configs(root: Optional[Path]) -> tuple[dict[str, Any], dict[str, Any]
             {},
         )
 
-    if desktop_cfg_path.is_file():
+    if engine_cfg_path.is_file():
         try:
-            json.loads(desktop_cfg_path.read_text(encoding="utf-8"))
+            json.loads(engine_cfg_path.read_text(encoding="utf-8"))
         except Exception as exc:
             return (
                 _make_check(
                     "configs",
                     "error",
-                    f"Desktop config/config.json is invalid JSON: {exc}",
+                    f"config/config.json is invalid JSON: {exc}",
                     details=details,
                     fix_hint="Repair config/config.json or copy from config/config-example.json.",
                 ),
                 cli_cfg,
             )
 
-    if not cli_cfg_path.is_file():
+    if not engine_cfg_path.is_file():
         return (
             _make_check(
                 "configs",
                 "warn",
-                f"config/cli_config.json not created yet (using defaults: via={cli_cfg.get('via')})",
+                f"config/config.json not created yet (effective_via={cli_cfg.get('via')})",
                 details=details,
-                fix_hint="Run: manga-translator-cli config cli-init",
+                fix_hint="Run: manga-translator-cli config cli-reset",
             ),
             cli_cfg,
         )
@@ -241,7 +242,7 @@ def _check_configs(root: Optional[Path]) -> tuple[dict[str, Any], dict[str, Any]
         _make_check(
             "configs",
             "ok",
-            f"CLI config OK (via={cli_cfg.get('via')}, concurrent={cli_cfg.get('concurrent')})",
+            f"Config OK (effective_via={cli_cfg.get('via')}, concurrent={cli_cfg.get('concurrent')})",
             details=details,
         ),
         cli_cfg,

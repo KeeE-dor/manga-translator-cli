@@ -255,32 +255,48 @@ def _resolve_config_paths(repo_root: Optional[Path] = None) -> tuple[Path, Path]
     return cfg_path, example_path
 
 
+def _strip_agent_cli(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if k != "agent_cli"}
+
+
 def load_engine_config(repo_root: Optional[Path] = None) -> dict[str, Any]:
-    """Load ``config/config.json`` (falling back to ``config/config-example.json`` or defaults)."""
+    """Load ``config/config.json`` engine sections (excluding ``agent_cli``)."""
     cfg_path, example_path = _resolve_config_paths(repo_root)
     for candidate in (cfg_path, example_path):
         if candidate.is_file():
             try:
                 data = json.loads(candidate.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return data
+                    return _strip_agent_cli(data)
             except Exception:
                 pass
     return Config().model_dump(mode="json")
 
 
 def save_engine_config(data: dict[str, Any], repo_root: Optional[Path] = None) -> Path:
-    """Validate and persist engine config to ``config/config.json``."""
+    """Validate and persist engine config to ``config/config.json`` while preserving ``agent_cli``."""
     cfg_path, _example_path = _resolve_config_paths(repo_root)
+    existing_agent_cli: Optional[Any] = None
+    if cfg_path.is_file():
+        try:
+            existing_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(existing_raw, dict) and "agent_cli" in existing_raw:
+                existing_agent_cli = existing_raw["agent_cli"]
+        except Exception:
+            pass
+    cleaned_data = _strip_agent_cli(data or {})
     base = Config().model_dump(mode="python")
-    merged = deep_merge_dict(base, data or {})
+    merged = deep_merge_dict(base, cleaned_data)
     try:
         validated = Config.model_validate(merged)
     except Exception as exc:
         raise ValueError(f"Invalid engine config: {exc}") from exc
+    out_payload = validated.model_dump(mode="json")
+    if existing_agent_cli is not None:
+        out_payload["agent_cli"] = existing_agent_cli
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(
-        json.dumps(validated.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(out_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return cfg_path
@@ -299,12 +315,33 @@ def set_engine_param(dotted_key: str, raw_value: str, repo_root: Optional[Path] 
 
 
 def reset_engine_config(repo_root: Optional[Path] = None) -> Path:
-    """Reset ``config/config.json`` from ``config/config-example.json`` or Pydantic defaults."""
+    """Reset ``config/config.json`` engine sections from ``config/config-example.json`` while preserving ``agent_cli``."""
     cfg_path, example_path = _resolve_config_paths(repo_root)
+    existing_agent_cli: Optional[Any] = None
+    if cfg_path.is_file():
+        try:
+            existing_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(existing_raw, dict) and "agent_cli" in existing_raw:
+                existing_agent_cli = existing_raw["agent_cli"]
+        except Exception:
+            pass
+    example_agent_cli: Optional[Any] = None
+    engine_data: dict[str, Any] = Config().model_dump(mode="json")
     if example_path.is_file():
-        data = json.loads(example_path.read_text(encoding="utf-8"))
-        return save_engine_config(data if isinstance(data, dict) else {}, repo_root)
-    return save_engine_config(Config().model_dump(mode="json"), repo_root)
+        loaded = json.loads(example_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            if "agent_cli" in loaded:
+                example_agent_cli = loaded["agent_cli"]
+            engine_data = _strip_agent_cli(loaded)
+    saved_path = save_engine_config(engine_data, repo_root)
+    if existing_agent_cli is None and example_agent_cli is not None:
+        current_full = json.loads(saved_path.read_text(encoding="utf-8"))
+        current_full["agent_cli"] = example_agent_cli
+        saved_path.write_text(
+            json.dumps(current_full, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return saved_path
 
 
 def list_engine_params(

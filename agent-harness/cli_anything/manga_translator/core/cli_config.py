@@ -1,4 +1,4 @@
-"""Global CLI preferences loader/saver (config/cli_config.json + config/cli_config.example.json)."""
+"""Global CLI preferences loader/saver (config/config.json[\"agent_cli\"] + legacy fallback)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ from typing import Any, Optional
 
 from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
-CLI_CONFIG_FILENAME = "cli_config.json"
-CLI_CONFIG_EXAMPLE_FILENAME = "cli_config.example.json"
+CLI_CONFIG_FILENAME = "config.json"
+CLI_CONFIG_EXAMPLE_FILENAME = "config-example.json"
+LEGACY_CLI_CONFIG_FILENAME = "cli_config.json"
+LEGACY_CLI_CONFIG_EXAMPLE_FILENAME = "cli_config.example.json"
 
 DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "via": "agent",
@@ -83,27 +85,43 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
 
 
 def load_cli_config(repo_root: Optional[Path] = None) -> dict[str, Any]:
-    """Load merged CLI config: ``DEFAULT_CLI_CONFIG`` <- ``cli_config.example.json`` <- ``cli_config.json``."""
+    """Load merged CLI config: DEFAULT_CLI_CONFIG <- config-example.json["agent_cli"] <- legacy cli_config.* <- config.json["agent_cli"]."""
     merged = dict(DEFAULT_CLI_CONFIG)
     try:
         user_path, example_path = get_cli_config_paths(repo_root)
     except Exception:
         return merged
 
-    if example_path.is_file():
-        merged.update(_read_json_dict(example_path))
-    if user_path.is_file():
-        merged.update(_read_json_dict(user_path))
+    cfg_dir = user_path.parent
+    example_data = _read_json_dict(example_path)
+    if isinstance(example_data.get("agent_cli"), dict):
+        merged.update(example_data["agent_cli"])
+
+    legacy_example = _read_json_dict(cfg_dir / LEGACY_CLI_CONFIG_EXAMPLE_FILENAME)
+    if legacy_example:
+        merged.update(legacy_example)
+
+    legacy_user = _read_json_dict(cfg_dir / LEGACY_CLI_CONFIG_FILENAME)
+    if legacy_user:
+        merged.update(legacy_user)
+
+    user_data = _read_json_dict(user_path)
+    if isinstance(user_data.get("agent_cli"), dict):
+        merged.update(user_data["agent_cli"])
     return merged
 
 
 def save_cli_config(config_data: dict[str, Any], repo_root: Optional[Path] = None) -> Path:
-    """Atomically write user CLI preferences to ``config/cli_config.json``."""
-    user_path, _example_path = get_cli_config_paths(repo_root)
+    """Atomically write user CLI preferences into config/config.json["agent_cli"]."""
+    user_path, example_path = get_cli_config_paths(repo_root)
     user_path.parent.mkdir(parents=True, exist_ok=True)
+    full_cfg = _read_json_dict(user_path)
+    if not full_cfg:
+        full_cfg = _read_json_dict(example_path)
+    full_cfg["agent_cli"] = dict(config_data)
     tmp_path = user_path.with_suffix(".json.tmp")
     tmp_path.write_text(
-        json.dumps(config_data, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(full_cfg, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     tmp_path.replace(user_path)

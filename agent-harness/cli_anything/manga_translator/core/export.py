@@ -337,7 +337,7 @@ def run_concurrent_pipeline(
         if api_call_fn is None and not api_settings.candidates:
             raise ApiTranslateError(
                 f"No API key configured for provider '{api_settings.provider}'. "
-                "Configure your API key in desktop MTU (.env) or pass --api-provider.",
+                "Configure your API key in .env / config/config.json or pass --api-provider.",
                 error="api_config_error",
                 exit_code=2,
             )

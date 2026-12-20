@@ -816,7 +816,7 @@ def translate_check_api(
     api_model: Optional[str],
     api_base: Optional[str],
 ) -> None:
-    """Inspect resolved desktop MTU API configuration (sanitized, never prints keys)."""
+    """Inspect resolved .env / config/config.json API configuration (sanitized, never prints keys)."""
     res = inspect_api_config(provider=api_provider, model=api_model, base_url=api_base)
     _emit(
         state,

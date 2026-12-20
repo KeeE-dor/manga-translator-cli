@@ -1,4 +1,4 @@
-"""Direct API translation engine reusing desktop MTU configuration (.env + config.json)."""
+"""Direct API translation engine reusing .env / config/config.json configuration."""
 
 from __future__ import annotations
 
@@ -252,7 +252,7 @@ def resolve_api_runtime_settings(
     base_url: Optional[str] = None,
     config_overrides: Optional[dict[str, Any]] = None,
 ) -> ApiRuntimeSettings:
-    """Resolve effective API translation settings from desktop MTU ``.env`` + ``config/config.json``."""
+    """Resolve effective API translation settings from .env / config/config.json."""
     effective_root = repo_root
     if effective_root is None:
         try:
@@ -633,7 +633,7 @@ def call_api_translate(
     if not ordered:
         raise ApiTranslateError(
             f"No API key configured for provider '{settings.provider}'. "
-            "Configure your API key in desktop MTU (.env / Settings) or pass --api-provider.",
+            "Configure your API key in .env / config/config.json or pass --api-provider.",
             error="api_config_error",
             exit_code=2,
         )
@@ -866,7 +866,7 @@ def translate_via_api(
     if call_fn is None and not settings.candidates:
         raise ApiTranslateError(
             f"No API key configured for provider '{settings.provider}'. "
-            "Configure your API key in desktop MTU (.env) or pass --api-provider.",
+            "Configure your API key in .env / config/config.json or pass --api-provider.",
             error="api_config_error",
             exit_code=2,
         )
