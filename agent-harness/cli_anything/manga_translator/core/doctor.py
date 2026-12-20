@@ -1,4 +1,4 @@
-"""Environment diagnostics (`manga-translator-ui-cli doctor`).
+"""Environment diagnostics (`manga-translator-cli doctor`).
 
 Performs read-only checks on Python/Conda runtime, repository layout,
 required/optional packages, PyTorch/CUDA GPU readiness, CLI & desktop configs,
@@ -233,7 +233,7 @@ def _check_configs(root: Optional[Path]) -> tuple[dict[str, Any], dict[str, Any]
                 "warn",
                 f"config/cli_config.json not created yet (using defaults: via={cli_cfg.get('via')})",
                 details=details,
-                fix_hint="Run: manga-translator-ui-cli config cli-init",
+                fix_hint="Run: manga-translator-cli config cli-init",
             ),
             cli_cfg,
         )
@@ -331,7 +331,7 @@ def _check_gemlatch(cli_cfg: dict[str, Any]) -> dict[str, Any]:
             status,
             msg,
             details={"binary": None, "effective_via": effective_via},
-            fix_hint="Install gemlatch or switch default mode with: manga-translator-ui-cli config cli-set via agent",
+            fix_hint="Install gemlatch or switch default mode with: manga-translator-cli config cli-set via agent",
         )
     try:
         health = check_gemlatch_health(port=port, cdp_port=cdp_port, gemlatch_bin=binary)
@@ -399,7 +399,7 @@ def run_doctor(
 def format_doctor_report(report: dict[str, Any]) -> str:
     """Render a human-readable summary table for terminal output."""
     icons = {"ok": "[OK]  ", "warn": "[WARN]", "error": "[ERR] "}
-    lines: list[str] = ["manga-translator-ui-cli doctor", "-" * 48]
+    lines: list[str] = ["manga-translator-cli doctor", "-" * 48]
     for item in report.get("checks") or []:
         tag = icons.get(item.get("status", ""), "[INFO]")
         lines.append(f"{tag} {item.get('name', ''):12s} {item.get('summary', '')}")

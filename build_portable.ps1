@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Build a self-contained portable Windows bundle for manga-translator-ui-cli.
+    Build a self-contained portable Windows bundle for manga-translator-cli.
 
 .DESCRIPTION
     Packages a clean copy of the repository and the local Conda Python environment
@@ -46,7 +46,7 @@
 param(
     [string]$EnvDir = "",
     [string]$OutputDir = "",
-    [string]$BundleName = "manga-translator-ui-cli-portable",
+    [string]$BundleName = "manga-translator-cli-portable",
     [ValidateSet("7z", "zip", "dir")]
     [string]$Format = "7z",
     [ValidateRange(1, 9)]
@@ -189,9 +189,11 @@ Get-ChildItem -LiteralPath $sitePackages -Filter "cli_anything_manga_translator-
         Remove-Item -LiteralPath $directUrl -Force
     }
 }
-$hardcodedExe = Join-Path $scriptsDir "manga-translator-ui-cli.exe"
-if (Test-Path -LiteralPath $hardcodedExe) {
-    Remove-Item -LiteralPath $hardcodedExe -Force
+foreach ($exeName in @("manga-translator-cli.exe", "manga-translator-ui-cli.exe")) {
+    $hardcodedExe = Join-Path $scriptsDir $exeName
+    if (Test-Path -LiteralPath $hardcodedExe) {
+        Remove-Item -LiteralPath $hardcodedExe -Force
+    }
 }
 
 # Write relative .pth and sitecustomize.py so portable python works from any folder
@@ -220,9 +222,7 @@ New-Item -ItemType Directory -Path $StageApp -Force | Out-Null
 
 $codeDirs = @(
     "agent-harness",
-    "manga_translator",
-    "desktop_qt_ui",
-    "local_plugins"
+    "manga_translator"
 )
 foreach ($d in $codeDirs) {
     $src = Join-Path $RepoRoot $d
@@ -259,9 +259,9 @@ if ($IncludeAllFonts -and (Test-Path -LiteralPath (Join-Path $RepoRoot "fonts"))
 }
 
 # Copy public SKILL.md
-$skillSrc = Join-Path $RepoRoot "skills\manga-translator-ui-cli"
+$skillSrc = Join-Path $RepoRoot "skills\manga-translator-cli"
 if (Test-Path -LiteralPath $skillSrc) {
-    Invoke-Robocopy -Source $skillSrc -Destination (Join-Path $StageApp "skills\manga-translator-ui-cli")
+    Invoke-Robocopy -Source $skillSrc -Destination (Join-Path $StageApp "skills\manga-translator-cli")
 }
 
 # Copy sanitized config/ files and initialize clean defaults (via: agent)
@@ -357,27 +357,27 @@ set "PATH=%PORTABLE_ROOT%python;%PORTABLE_ROOT%python\Library\bin;%PORTABLE_ROOT
 "%PORTABLE_ROOT%python\python.exe" -m cli_anything.manga_translator %*
 exit /b %ERRORLEVEL%
 '@
-Write-Utf8NoBom -Path (Join-Path $StageRoot "manga-translator-ui-cli.bat") -Content $cliBatContent
+Write-Utf8NoBom -Path (Join-Path $StageRoot "manga-translator-cli.bat") -Content $cliBatContent
 
-# Also place a shim in python\Scripts\ so tools calling Scripts\manga-translator-ui-cli work
+# Also place a shim in python\Scripts\ so tools calling Scripts\manga-translator-cli work
 $scriptsShim = @'
 @echo off
-call "%~dp0..\..\manga-translator-ui-cli.bat" %*
+call "%~dp0..\..\manga-translator-cli.bat" %*
 exit /b %ERRORLEVEL%
 '@
-Write-Utf8NoBom -Path (Join-Path $scriptsDir "manga-translator-ui-cli.bat") -Content $scriptsShim
+Write-Utf8NoBom -Path (Join-Path $scriptsDir "manga-translator-cli.bat") -Content $scriptsShim
 
 $doctorBatContent = @'
 @echo off
 chcp 65001 >nul
 setlocal
 echo ============================================================
-echo   manga-translator-ui-cli Portable - Environment Check
+echo   manga-translator-cli Portable - Environment Check
 echo ============================================================
 echo.
-call "%~dp0manga-translator-ui-cli.bat" doctor --no-gemlatch
+call "%~dp0manga-translator-cli.bat" doctor --no-gemlatch
 echo.
-echo (Tip: if you use GemLatch, run "manga-translator-ui-cli doctor" after starting GemLatch)
+echo (Tip: if you use GemLatch, run "manga-translator-cli doctor" after starting GemLatch)
 echo.
 pause
 '@
@@ -390,69 +390,55 @@ setlocal
 set "TARGET_DIR=%~dp0"
 if "%TARGET_DIR:~-1%"=="\" set "TARGET_DIR=%TARGET_DIR:~0,-1%"
 echo ============================================================
-echo   将便携版 manga-translator-ui-cli 注册到当前用户 PATH
+echo   将便携版 manga-translator-cli 注册到当前用户 PATH
 echo ============================================================
 echo 目标目录: %TARGET_DIR%
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = $env:TARGET_DIR; $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @(); if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -and $_.Trim() -ne '' } }; if ($parts -contains $dir) { Write-Host 'PATH 中已包含该目录，无需重复添加。' -ForegroundColor Yellow } else { $newPath = (($parts + $dir) -join ';'); [Environment]::SetEnvironmentVariable('Path', $newPath, 'User'); Write-Host '已成功添加到用户 PATH！' -ForegroundColor Green }"
 echo.
 echo 请重新打开终端或 AI Agent 后，即可在任意位置直接运行:
-echo   manga-translator-ui-cli doctor
+echo   manga-translator-cli doctor
 echo.
 pause
 '@
 Write-Utf8NoBom -Path (Join-Path $StageRoot "02_注册CLI到系统PATH.bat") -Content $addPathBatContent
 
-$uiBatContent = @'
-@echo off
-chcp 65001 >nul
-setlocal
-set "PORTABLE_ROOT=%~dp0"
-set "PYTHONPATH=%PORTABLE_ROOT%app;%PYTHONPATH%"
-set "HF_ENDPOINT=https://hf-mirror.com"
-set "PYTHONUTF8=1"
-set "PATH=%PORTABLE_ROOT%python;%PORTABLE_ROOT%python\Library\bin;%PORTABLE_ROOT%python\Scripts;%PATH%"
-cd /d "%PORTABLE_ROOT%app"
-"%PORTABLE_ROOT%python\python.exe" -m desktop_qt_ui.main
-pause
-'@
-Write-Utf8NoBom -Path (Join-Path $StageRoot "03_启动桌面端UI.bat") -Content $uiBatContent
-
 $readmeTxt = @'
 ============================================================
-  manga-translator-ui-cli 绿色便携整合包 使用说明
+  manga-translator-cli 绿色便携整合包 使用说明
 ============================================================
 
 1. 解压位置
-   请解压到任意非系统受限目录（建议路径简洁，例如 D:\manga-translator-ui-cli-portable\）。
+   请解压到任意非系统受限目录（建议路径简洁，例如 D:\manga-translator-cli-portable\）。
    如果移动了文件夹位置，重新双击一次 02_注册CLI到系统PATH.bat 即可。
 
 2. 快速开始（两步完成）
    第一步：双击「01_环境自检(doctor).bat」，确认显卡与环境显示 HEALTHY。
            （若使用 NVIDIA 显卡且提示 CUDA 不可用，请更新 NVIDIA 显卡驱动至最新版。）
    第二步：双击「02_注册CLI到系统PATH.bat」，将命令行工具加入系统 PATH。
-           完成后新开终端或重启你的 AI Agent，即可直接调用 manga-translator-ui-cli。
+           完成后新开终端或重启你的 AI Agent，即可直接调用 manga-translator-cli。
 
 3. 接入 AI Agent
-   将本目录下 app\skills\manga-translator-ui-cli\SKILL.md 导入或复制到你所使用的
+   将本目录下 app\skills\manga-translator-cli\SKILL.md 导入或复制到你所使用的
    AI Agent（如 WorkBuddy、Antigravity、Cursor、Claude Code 等）的技能目录即可。
    默认翻译通道为 via agent（完全免费，无需 API Key，也无需部署本地大语言模型）。
 
-4. 首次运行说明
+4. 命令行全参数调参 & MTU 编辑器兼容
+   - 运行 manga-translator-cli config list-params 查看全部检测/OCR/修图/渲染参数。
+   - 运行 manga-translator-cli config engine-set <section.key> <value> 持久化修改参数。
+   - 翻译生成的 manga_translator_work/ 与原版 manga-translator-ui 100% 兼容，随时可直接拖入原版 MTU 编辑。
+
+5. 首次运行说明
    首次翻译时，文字检测、OCR 和修图模型会自动通过国内镜像 (hf-mirror.com) 下载到
    app\models\ 目录。如你已有原版 manga-translator-ui 的 models 文件夹，可直接
    复制覆盖到 app\models\ 免去重复下载。
-
-5. 可选：桌面端配置同步与 GemLatch
-   - 双击「03_启动桌面端UI.bat」可打开原版桌面端调整字体/检测器/修图参数，CLI 会自动同步读取。
-   - 如需外挂 GemLatch 调用免费网页端 Gemini，请参考 app\README.md 中的配置步骤。
 '@
 Write-Utf8NoBom -Path (Join-Path $StageRoot "使用说明.txt") -Content $readmeTxt
 
 # 5. Self-verify staged portable bundle (run from TEMP + scan bundle for secrets)
 if (-not $SkipVerify) {
     Write-Step "5/6 Verifying staged portable bundle"
-    $batPath = Join-Path $StageRoot "manga-translator-ui-cli.bat"
+    $batPath = Join-Path $StageRoot "manga-translator-cli.bat"
     $prevLoc = Get-Location
     $prevEap = $ErrorActionPreference
     try {

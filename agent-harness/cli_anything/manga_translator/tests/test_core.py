@@ -3159,7 +3159,7 @@ def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
     assert doc["ok"] is True
     assert doc["summary"]["error"] == 0
     rendered = format_doctor_report(doc)
-    assert "manga-translator-ui-cli doctor" in rendered
+    assert "manga-translator-cli doctor" in rendered
     assert "HEALTHY" in rendered
 
     res_doc = runner.invoke(cli, ["--json", "doctor", "--no-api", "--no-gemlatch"])

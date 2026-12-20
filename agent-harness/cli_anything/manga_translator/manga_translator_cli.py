@@ -1,4 +1,4 @@
-"""Click CLI and interactive REPL for manga-translator-ui-cli."""
+"""Click CLI and interactive REPL for manga-translator-cli."""
 
 from __future__ import annotations
 
@@ -285,10 +285,10 @@ def _resolve_page_json_path(project: dict[str, Any], page_index: int) -> Path:
 @click.option("--json", "json_mode", is_flag=True, help="Emit compact single-line JSON output to stdout.")
 @click.option("--project", "project_path", type=click.Path(dir_okay=False), default=None, help="Path to project JSON file.")
 @click.option("--dry-run", is_flag=True, help="Skip persisting automatic project changes.")
-@click.version_option(version=__version__, prog_name="manga-translator-ui-cli")
+@click.version_option(version=__version__, prog_name="manga-translator-cli")
 @click.pass_context
 def cli(ctx: click.Context, json_mode: bool, project_path: Optional[str], dry_run: bool) -> None:
-    """CLI-Anything harness for manga-translator-ui."""
+    """Standalone agent-native CLI for manga translation (100% MTU-editable output)."""
     state = ctx.ensure_object(_CliState)
     state.json_mode = json_mode or state.json_mode
     state.dry_run = dry_run or state.dry_run

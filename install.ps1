@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    One-click installer for manga-translator-ui-cli on Windows (PowerShell 5.1+).
+    One-click installer for manga-translator-cli on Windows (PowerShell 5.1+).
 
 .DESCRIPTION
     Sets up a Python 3.12 Conda environment (or .venv fallback), installs PyTorch
-    (CUDA or CPU) and project dependencies, installs manga-translator-ui-cli in
+    (CUDA or CPU) and project dependencies, installs manga-translator-cli in
     editable mode, initializes config/cli_config.json, and runs `doctor`.
 
 .PARAMETER EnvName
@@ -63,7 +63,7 @@ function Invoke-Checked {
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RepoRoot
 
-Write-Host "manga-translator-ui-cli Windows Installer" -ForegroundColor Green
+Write-Host "manga-translator-cli Windows Installer (KeeE-dor/manga-translator-cli)" -ForegroundColor Green
 Write-Host "Repository: $RepoRoot"
 Write-Host "Options   : EnvName=$EnvName, CudaVersion=$CudaVersion, UseMirror=$UseMirror, CliOnly=$CliOnly"
 
@@ -131,7 +131,7 @@ if (-not $CliOnly -and -not $SkipTorch) {
 }
 
 # 3. Install project & CLI dependencies
-Write-Step "3/5 Installing project dependencies and manga-translator-ui-cli"
+Write-Step "3/5 Installing project dependencies and manga-translator-cli"
 if (-not $CliOnly) {
     $ReqFile = Join-Path $RepoRoot "requirements.txt"
     if (Test-Path -LiteralPath $ReqFile) {
@@ -157,7 +157,7 @@ if (-not (Test-Path -LiteralPath $CliCfg) -and (Test-Path -LiteralPath $CliExamp
 
 # 5. Run doctor check
 Write-Step "5/5 Running environment self-check (doctor)"
-& $PythonExe -m cli_anything.manga_translator doctor
+& $PythonExe -m cli_anything.manga_translator doctor --no-gemlatch
 $DoctorExit = $LASTEXITCODE
 
 Write-Host ""
@@ -167,5 +167,5 @@ if ($CondaCmd) {
 } else {
     Write-Host "Activate environment with: .\.venv\Scripts\Activate.ps1"
 }
-Write-Host "Run CLI with: manga-translator-ui-cli --help"
+Write-Host "Run CLI with: manga-translator-cli --help"
 exit $DoctorExit
