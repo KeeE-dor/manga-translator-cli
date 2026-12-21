@@ -65,6 +65,7 @@ class EngineCapabilities:
     supports_openai_bridge: bool = False
     supports_agent_bridge: bool = False
     output_formats: tuple[str, ...] = ("png", "jpg", "webp")
+    uses_project_artifacts: bool = False
 
 
 @dataclass(frozen=True)

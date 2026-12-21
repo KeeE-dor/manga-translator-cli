@@ -103,3 +103,18 @@ def test_missing_json_after_enqueue_marks_translation_failed(tmp_path, monkeypat
     assert not result["ok"]
     assert not result["stages"]["translate_cdp"]["ok"]
     assert result["failed_pages"] == [{"page": 0, "stage": "translate", "reason": "missing_translations_json"}]
+
+
+def test_engine_route_precedence_and_fallback():
+    from types import SimpleNamespace
+    from cli_anything.manga_translator.contracts.models import EngineCapabilities
+    from cli_anything.manga_translator.pipeline.strategy import EngineStrategy, select_strategy
+
+    caps = EngineCapabilities(supports_builtin_translate=True, supports_agent_bridge=True, supports_openai_bridge=True)
+    engine = SimpleNamespace(capabilities=lambda: caps, run_bridge_pipeline=bool, run_builtin_pipeline=bool, start_agent_bridge_session=bool)
+    assert select_strategy(engine, "api", "external") is EngineStrategy.EXTERNAL
+    assert select_strategy(engine, "agent", "builtin") is EngineStrategy.BUILTIN
+    assert select_strategy(engine, "agent", "bridge") is EngineStrategy.AGENT_BRIDGE
+    assert select_strategy(engine, "api", "bridge") is EngineStrategy.BRIDGE
+    engine.run_bridge_pipeline = None
+    assert select_strategy(engine, "api", "bridge") is EngineStrategy.EXTERNAL

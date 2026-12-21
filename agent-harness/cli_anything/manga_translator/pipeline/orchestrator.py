@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from cli_anything.manga_translator.contracts.models import TextBlock
+from .strategy import EngineStrategy, select_strategy, uses_project_artifacts
 from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS
 from cli_anything.manga_translator.contracts.protocols import EngineBackend
 from cli_anything.manga_translator.core.manifest import (
@@ -207,17 +208,9 @@ def _run_generic_engine_pipeline(
     config_overrides: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
-    eff_koharu_mode = str(koharu_mode or "bridge").strip().lower()
-    is_builtin_dispatch = (
-        (eff_koharu_mode == "builtin" or mode == "builtin")
-        and engine_backend.capabilities().supports_builtin_translate
-        and hasattr(engine_backend, "run_builtin_pipeline")
-    )
-    is_agent_bridge_dispatch = (
-        mode == "agent"
-        and engine_backend.capabilities().supports_agent_bridge
-        and hasattr(engine_backend, "start_agent_bridge_session")
-    )
+    strategy = select_strategy(engine_backend, mode, koharu_mode)
+    is_builtin_dispatch = strategy is EngineStrategy.BUILTIN
+    is_agent_bridge_dispatch = strategy is EngineStrategy.AGENT_BRIDGE
     if not is_builtin_dispatch and not is_agent_bridge_dispatch and mode == "agent":
         raise ValueError(
             f"Translation mode 'agent' (--self-translate) is not supported with engine '{engine_backend.name}' "
@@ -285,12 +278,7 @@ def _run_generic_engine_pipeline(
         "stages": {},
     }
 
-    if (
-        engine_backend.capabilities().supports_openai_bridge
-        and str(koharu_mode or "bridge").strip().lower() == "bridge"
-        and mode in {"cdp", "gemlatch", "api", "cmd"}
-        and hasattr(engine_backend, "run_bridge_pipeline")
-    ):
+    if strategy is EngineStrategy.BRIDGE:
         if mode == "cmd":
             if not translate_cmd:
                 raise ValueError("translate_cmd is required for bridge mode with --via cmd.")
@@ -642,7 +630,8 @@ def run_pipeline(
             pass
 
     mode = str(via or "gemlatch").strip().lower()
-    concurrent_transport = concurrent and engine_key == "mtu" and supports_concurrent(mode)
+    project_pipeline = uses_project_artifacts(engine_backend, engine_key)
+    concurrent_transport = concurrent and project_pipeline and supports_concurrent(mode)
     if not concurrent_transport and mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
         raise ValueError(
             f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, cdp, agent, api, cmd, or builtin."
@@ -660,8 +649,7 @@ def run_pipeline(
             config_overrides,
         )
 
-    # Generic engine-agnostic execution path for any non-MTU registered EngineBackend
-    if engine_key != "mtu":
+    if not project_pipeline:
         return _run_generic_engine_pipeline(
             effective_project,
             engine_backend=engine_backend,

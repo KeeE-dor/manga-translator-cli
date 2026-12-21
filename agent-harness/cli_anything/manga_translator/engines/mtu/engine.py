@@ -171,6 +171,7 @@ class MtuEngine:
         supports_persistent_session=True,
         supports_gpu=True,
         supports_concurrent_pages=True,
+        uses_project_artifacts=True,
         supports_inpaint_stage=True,
         supports_external_edit=True,
         supports_openai_bridge=False,
