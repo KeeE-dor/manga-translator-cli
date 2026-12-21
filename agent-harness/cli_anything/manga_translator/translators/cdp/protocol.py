@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -1197,6 +1198,358 @@ def invoke_web_cdp(
     return res
 
 
+async def _run_cdp_image_interaction(
+    ws_url: str,
+    guide_image_path: Path,
+    prompt_text: str,
+    out_path: Path,
+    *,
+    site_key: str,
+    profile: dict[str, Any],
+    timeout_sec: int,
+    continue_chat: bool,
+) -> dict[str, Any]:
+    """Upload a guide image via CDP, submit prompt, wait for generated <img>, and save PNG bytes."""
+    try:
+        import websockets  # type: ignore
+    except ImportError as exc:
+        raise WebCdpError(
+            "Python package 'websockets' is required for --via cdp. Install it with: pip install websockets",
+            exit_code=12,
+            error="missing_websockets",
+        ) from exc
+
+    effective_timeout = max(20, int(timeout_sec))
+    deadline = time.monotonic() + effective_timeout
+    ws_error_types: tuple[type[BaseException], ...] = (OSError, ConnectionError)
+    ws_exc_mod = sys.modules.get("websockets.exceptions")
+    if ws_exc_mod is not None:
+        base_ws_exc = getattr(ws_exc_mod, "WebSocketException", None)
+        if isinstance(base_ws_exc, type) and issubclass(base_ws_exc, BaseException):
+            ws_error_types = (*ws_error_types, base_ws_exc)
+
+    input_sels = list(profile.get("input_selectors") or ["div[contenteditable='true']", "textarea"])
+    send_sels = list(profile.get("send_selectors") or ["button[type='submit']", "button.send-button"])
+    stop_sels = list(profile.get("stop_selectors") or ["button[aria-label*='Stop']"])
+    resp_sels = list(profile.get("response_selectors") or ["model-response", ".model-response-text", "main"])
+    file_sels = list(profile.get("file_input_selectors") or ["input[type='file']"])
+    if "input[type='file']" not in file_sels:
+        file_sels.append("input[type='file']")
+    new_chat_url = str(profile.get("new_chat_url") or "")
+
+    try:
+        async with websockets.connect(ws_url, max_size=64 * 1024 * 1024) as ws:
+            cdp = _CdpSession(ws)
+            await cdp.send("Page.enable")
+            await cdp.send("Runtime.enable")
+            await cdp.send("DOM.enable")
+
+            cur_url = str(await cdp.eval_js("location.href") or "")
+            if not continue_chat and new_chat_url and cur_url and not cur_url.startswith(new_chat_url):
+                try:
+                    await cdp.send("Page.navigate", {"url": new_chat_url}, timeout=30.0)
+                    await asyncio.sleep(1.0)
+                except Exception:
+                    pass
+
+            # Snapshot existing response images before sending
+            before_imgs_js = f"""
+            (() => {{
+                const sels = {json.dumps(resp_sels)};
+                const srcs = [];
+                for (const s of sels) {{
+                    for (const root of document.querySelectorAll(s)) {{
+                        for (const img of root.querySelectorAll('img')) {{
+                            if (img.src) srcs.push(img.src);
+                        }}
+                    }}
+                }}
+                return srcs;
+            }})()
+            """
+            before_srcs = set(await cdp.eval_js(before_imgs_js) or [])
+
+            # Upload guide image via DOM.setFileInputFiles
+            doc = await cdp.send("DOM.getDocument", {"depth": -1})
+            root_id = int((doc.get("root") or {}).get("nodeId") or 0)
+            uploaded = False
+            if root_id:
+                for fsel in file_sels:
+                    qres = await cdp.send("DOM.querySelector", {"nodeId": root_id, "selector": fsel})
+                    nid = int(qres.get("nodeId") or 0)
+                    if nid:
+                        await cdp.send(
+                            "DOM.setFileInputFiles",
+                            {"nodeId": nid, "files": [str(guide_image_path.resolve())]},
+                        )
+                        uploaded = True
+                        await asyncio.sleep(0.5)
+                        break
+            if not uploaded:
+                raise WebCdpError(
+                    f"Failed to locate file input to upload guide image on '{site_key}'.",
+                    exit_code=12,
+                    error="cdp_upload_failed",
+                )
+
+            # Focus input and insert prompt
+            focus_js = f"""
+            (() => {{
+                const sels = {json.dumps(input_sels)};
+                for (const s of sels) {{
+                    const el = document.querySelector(s);
+                    if (el && el.offsetParent !== null) {{
+                        el.focus();
+                        return true;
+                    }}
+                }}
+                return false;
+            }})()
+            """
+            if not await cdp.eval_js(focus_js):
+                raise WebCdpError(
+                    f"Failed to focus input box on '{site_key}'.",
+                    exit_code=12,
+                    error="cdp_focus_failed",
+                )
+            await cdp.send("Input.insertText", {"text": prompt_text}, timeout=30.0)
+
+            click_send_js = f"""
+            (() => {{
+                const sels = {json.dumps(send_sels)};
+                for (const s of sels) {{
+                    const btn = document.querySelector(s);
+                    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                        btn.click();
+                        return true;
+                    }}
+                }}
+                return false;
+            }})()
+            """
+            clicked = bool(await cdp.eval_js(click_send_js))
+            if not clicked:
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                )
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                )
+
+            # Poll for a new generated image in response area and extract as data URL
+            poll_img_js = f"""
+            (async () => {{
+                const respSels = {json.dumps(resp_sels)};
+                const stopSels = {json.dumps(stop_sels)};
+                const beforeSet = new Set({json.dumps(sorted(before_srcs))});
+                let busy = false;
+                for (const s of stopSels) {{
+                    const el = document.querySelector(s);
+                    if (el && el.offsetParent !== null) {{ busy = true; break; }}
+                }}
+                let lastText = '';
+                const candidates = [];
+                for (const s of respSels) {{
+                    for (const root of document.querySelectorAll(s)) {{
+                        const txt = (root.innerText || '').trim();
+                        if (txt) lastText = txt;
+                        for (const img of root.querySelectorAll('img')) {{
+                            const src = img.currentSrc || img.src || '';
+                            if (!src || beforeSet.has(src)) continue;
+                            const w = img.naturalWidth || img.width || 0;
+                            const h = img.naturalHeight || img.height || 0;
+                            if (img.complete && (src.startsWith('data:image/') || (w >= 64 && h >= 64))) {{
+                                candidates.push({{ img, src, w, h }});
+                            }}
+                        }}
+                    }}
+                }}
+                if (!candidates.length) {{
+                    return {{ ready: false, busy, lastText }};
+                }}
+                const chosen = candidates[candidates.length - 1];
+                let dataUrl = '';
+                if (chosen.src.startsWith('data:image/')) {{
+                    dataUrl = chosen.src;
+                }} else {{
+                    try {{
+                        const resp = await fetch(chosen.src, {{ credentials: 'include' }});
+                        const blob = await resp.blob();
+                        dataUrl = await new Promise((resolve, reject) => {{
+                            const reader = new FileReader();
+                            reader.onloadend = () => resolve(String(reader.result || ''));
+                            reader.onerror = () => reject(new Error('filereader_failed'));
+                            reader.readAsDataURL(blob);
+                        }});
+                    }} catch (_e) {{
+                        const canvas = document.createElement('canvas');
+                        canvas.width = chosen.w || 1;
+                        canvas.height = chosen.h || 1;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(chosen.img, 0, 0);
+                        dataUrl = canvas.toDataURL('image/png');
+                    }}
+                }}
+                return {{ ready: Boolean(dataUrl), busy, dataUrl, width: chosen.w, height: chosen.h, lastText }};
+            }})()
+            """
+
+            data_url = ""
+            saw_busy = False
+            text_only_ticks = 0
+            last_seen_txt = ""
+            while time.monotonic() < deadline:
+                state = await cdp.eval_js(poll_img_js, timeout=30.0) or {}
+                if isinstance(state, dict) and state.get("ready") and state.get("dataUrl"):
+                    data_url = str(state["dataUrl"])
+                    break
+                busy_now = bool(state.get("busy")) if isinstance(state, dict) else False
+                if busy_now:
+                    saw_busy = True
+                    text_only_ticks = 0
+                last_txt = str(state.get("lastText") or "") if isinstance(state, dict) else ""
+                if last_txt:
+                    rl_err = _detect_rate_limit_or_captcha(last_txt, cur_url)
+                    if rl_err:
+                        raise WebCdpError(
+                            f"CDP image generation blocked ({rl_err}) on '{site_key}'.",
+                            exit_code=12,
+                            error=rl_err,
+                        )
+                    if (
+                        saw_busy
+                        and not busy_now
+                        and last_txt.strip().lower() not in _THINKING_PLACEHOLDERS
+                    ):
+                        if last_txt == last_seen_txt:
+                            text_only_ticks += 1
+                            if text_only_ticks >= 6:
+                                raise WebCdpError(
+                                    f"CDP model returned text without an image on '{site_key}': {last_txt[:200]}",
+                                    exit_code=5,
+                                    error="cdp_image_not_generated",
+                                    details={"site": site_key, "text_excerpt": last_txt[:200]},
+                                )
+                        else:
+                            last_seen_txt = last_txt
+                            text_only_ticks = 0
+                await asyncio.sleep(min(_POLL_INTERVAL_SEC, 0.5))
+
+            if not data_url or "," not in data_url:
+                raise WebCdpError(
+                    f"Timed out waiting for generated image on '{site_key}' after {effective_timeout}s.",
+                    exit_code=5,
+                    error="cdp_image_timeout",
+                )
+
+            _header, b64_payload = data_url.split(",", 1)
+            raw_bytes = base64.b64decode(b64_payload)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+            tmp_path.write_bytes(raw_bytes)
+            tmp_path.replace(out_path)
+
+            final_url = str(await cdp.eval_js("location.href") or cur_url)
+            return {
+                "ok": True,
+                "site": site_key,
+                "output_path": str(out_path),
+                "bytes": len(raw_bytes),
+                "chat_url": final_url,
+            }
+    except WebCdpError:
+        raise
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        raise WebCdpError(
+            f"CDP image interaction timed out after {effective_timeout}s on '{site_key}': {exc}",
+            exit_code=5,
+            error="cdp_timeout",
+            details={"site": site_key, "error": str(exc)},
+        ) from exc
+    except ws_error_types as exc:
+        raise WebCdpError(
+            f"CDP image connection error on '{site_key}': {exc}",
+            exit_code=12,
+            error="cdp_connection_error",
+            details={"site": site_key, "error": str(exc)},
+        ) from exc
+
+
+def invoke_web_cdp_image(
+    guide_image_path: str | Path,
+    prompt_text: str,
+    out_path: str | Path,
+    *,
+    cdp_port: int = 9333,
+    cdp_url: Optional[str] = None,
+    cdp_site: str = "gemini",
+    timeout_sec: int = 300,
+    continue_chat: bool = False,
+    repo_root: Optional[Path] = None,
+    cooldown_range: Optional[tuple[float, float]] = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Upload ``guide_image_path`` to a logged-in web AI tab via CDP and save the returned image."""
+    global _LAST_CDP_FINISH_TS
+    guide_p = Path(guide_image_path).expanduser().resolve()
+    out_p = Path(out_path).expanduser().resolve()
+    if not guide_p.is_file():
+        raise FileNotFoundError(f"Guide image not found: {guide_p}")
+
+    route = kwargs.get("route") or CdpRoute()
+    endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
+    if _LAST_CDP_FINISH_TS > 0.0:
+        cd_lo, cd_hi = _resolve_cooldown_range(cooldown_range)
+        if cd_hi > 0.0:
+            target_wait = random.uniform(cd_lo, cd_hi) if cd_hi > cd_lo else cd_lo
+            remaining_wait = target_wait - (time.monotonic() - _LAST_CDP_FINISH_TS)
+            if remaining_wait > 0.0:
+                time.sleep(remaining_wait)
+
+    t0 = time.monotonic()
+    site_key = ""
+    tab_id = ""
+    created_new = False
+    try:
+        site_key, tab, created_new = route.select(endpoint, cdp_site or "gemini")
+        tab_id = str(tab.get("id") or "")
+        profile = load_cdp_site_profile(site_key, repo_root=repo_root)
+        ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            raise WebCdpError(
+                f"CDP tab for '{site_key}' has no webSocketDebuggerUrl.",
+                exit_code=12,
+                error="cdp_missing_ws_url",
+            )
+        loop = asyncio.new_event_loop()
+        try:
+            res = loop.run_until_complete(
+                _run_cdp_image_interaction(
+                    ws_url,
+                    guide_p,
+                    prompt_text,
+                    out_p,
+                    site_key=site_key,
+                    profile=profile,
+                    timeout_sec=int(timeout_sec),
+                    continue_chat=bool(continue_chat),
+                )
+            )
+        finally:
+            loop.close()
+    except WebCdpError:
+        if created_new and tab_id:
+            _close_cdp_tab(endpoint, tab_id)
+        raise
+    finally:
+        _LAST_CDP_FINISH_TS = time.monotonic()
+
+    res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+    return res
+
+
 __all__ = [
     "SITE_PROFILES",
     "WebCdpError",
@@ -1221,7 +1574,9 @@ __all__ = [
     "check_cdp_health",
     "detect_site_from_url",
     "find_repo_root",
+    "_run_cdp_image_interaction",
     "invoke_web_cdp",
+    "invoke_web_cdp_image",
     "list_cdp_tabs",
     "load_cdp_site_profile",
     "resolve_cdp_endpoint",

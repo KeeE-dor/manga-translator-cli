@@ -89,6 +89,7 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "koharu_bridge_port": 18787,
     "koharu_bin": None,
     "koharu_auto_launch": True,
+    "roundtrip_detector": "auto",
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(
@@ -185,7 +186,7 @@ def validate_cli_mode_exclusivity(
     via_from_cli: bool,
     self_translate_from_cli: bool,
     explicit_gemlatch_opts: Optional[list[str]] = None,
-    allowed_modes: tuple[str, ...] = ("gemlatch", "cdp", "agent", "api", "cmd", "builtin"),
+    allowed_modes: tuple[str, ...] = ("gemlatch", "cdp", "agent", "api", "cmd", "builtin", "manual"),
 ) -> tuple[str, bool]:
     """Resolve effective ``(via, self_translate)`` while enforcing strict mutual exclusion.
 

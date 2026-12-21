@@ -64,6 +64,7 @@ class EngineCapabilities:
     supports_external_edit: bool = False
     supports_openai_bridge: bool = False
     supports_agent_bridge: bool = False
+    supports_image_roundtrip: bool = False
     output_formats: tuple[str, ...] = ("png", "jpg", "webp")
     uses_project_artifacts: bool = False
 

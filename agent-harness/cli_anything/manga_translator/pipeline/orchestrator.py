@@ -208,18 +208,25 @@ def _run_generic_engine_pipeline(
     koharu_auto_launch: bool = True,
     daemon_idle_timeout: int = 600,
     config_overrides: Optional[dict[str, Any]],
+    koharu_mcp_url: Optional[str] = None,
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
     strategy = select_strategy(engine_backend, mode, koharu_mode)
     is_builtin_dispatch = strategy is EngineStrategy.BUILTIN
     is_agent_bridge_dispatch = strategy is EngineStrategy.AGENT_BRIDGE
-    if not is_builtin_dispatch and not is_agent_bridge_dispatch and mode == "agent":
+    is_image_roundtrip_dispatch = strategy is EngineStrategy.IMAGE_ROUNDTRIP
+    if getattr(engine_backend.capabilities(), "supports_image_roundtrip", False) and not is_image_roundtrip_dispatch:
+        raise ValueError(
+            f"Unsupported translation mode '{mode}' for engine '{engine_backend.name}'. "
+            "Roundtrip engine only supports --via cdp or --via manual."
+        )
+    if not is_builtin_dispatch and not is_agent_bridge_dispatch and not is_image_roundtrip_dispatch and mode == "agent":
         raise ValueError(
             f"Translation mode 'agent' (--self-translate) is not supported with engine '{engine_backend.name}' "
             "in `pipeline run`. Use `--engine mtu`, run `extract run` / `text export` / `text import` / `render run`, "
             "or run with `--via cdp|gemlatch|api|cmd`."
         )
-    if not is_builtin_dispatch and not is_agent_bridge_dispatch and mode not in {"cmd", "cdp", "gemlatch", "api"}:
+    if not is_builtin_dispatch and not is_agent_bridge_dispatch and not is_image_roundtrip_dispatch and mode not in {"cmd", "cdp", "gemlatch", "api"}:
         raise ValueError(
             f"Unsupported translation mode '{mode}' for engine '{engine_backend.name}'. "
             "Expected cmd, cdp, gemlatch, or api."
@@ -234,6 +241,61 @@ def _run_generic_engine_pipeline(
     effective_format = preset_cfg["output_format"]
     indices, image_paths = select_image_paths(project, pages_spec)
     merged_cfg = deep_merge_dict(project.get("config_overrides") or {}, config_overrides or {})
+
+    if is_image_roundtrip_dispatch:
+        custom_prompt: Optional[str] = None
+        if prompt_file:
+            p_file = Path(prompt_file).expanduser()
+            if p_file.is_file():
+                custom_prompt = p_file.read_text(encoding="utf-8").strip() or None
+        detector_val = str(
+            (merged_cfg.get("roundtrip_detector") if isinstance(merged_cfg, dict) else None)
+            or getattr(engine_backend, "detector", "auto")
+            or "auto"
+        )
+        image_translate_fn = None
+        if mode == "cdp":
+            from cli_anything.manga_translator.translators.cdp.protocol import invoke_web_cdp_image
+
+            eff_site = "gemini" if not cdp_site or cdp_site == "auto" else cdp_site
+
+            def _cdp_img_cb(
+                guide_png: Path,
+                prompt_text: str,
+                returned_png: Path,
+                *,
+                timeout_sec: int = 300,
+            ) -> dict[str, Any]:
+                return invoke_web_cdp_image(
+                    guide_png,
+                    prompt_text,
+                    returned_png,
+                    cdp_port=cdp_port,
+                    cdp_url=cdp_url,
+                    cdp_site=eff_site,
+                    timeout_sec=timeout_sec,
+                )
+
+            image_translate_fn = _cdp_img_cb
+
+        rt_summary = engine_backend.run_image_roundtrip_pipeline(
+            image_paths,
+            via=mode,
+            image_translate_fn=image_translate_fn,
+            output_dir=output_dir,
+            save_to_chinese_dir=effective_chinese,
+            output_format=effective_format or "png",
+            detector=detector_val,
+            prompt=custom_prompt,
+            max_retries=max_retries,
+            timeout_sec=timeout_sec,
+            overwrite=overwrite,
+            koharu_mcp_url=koharu_mcp_url,
+            work_dir=project.get("work_dir"),
+        )
+        if isinstance(rt_summary, dict):
+            rt_summary.setdefault("via", mode)
+        return rt_summary
 
     if is_builtin_dispatch:
         builtin_summary = engine_backend.run_builtin_pipeline(
@@ -633,7 +695,7 @@ def run_pipeline(
     mode = str(via or "gemlatch").strip().lower()
     project_pipeline = uses_project_artifacts(engine_backend, engine_key)
     concurrent_transport = concurrent and project_pipeline and supports_concurrent(mode)
-    if not concurrent_transport and mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
+    if not concurrent_transport and mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin", "manual"}:
         raise ValueError(
             f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, cdp, agent, api, cmd, or builtin."
         )
@@ -660,6 +722,7 @@ def run_pipeline(
             koharu_bridge_port=koharu_bridge_port,
             koharu_bin=koharu_bin,
             koharu_auto_launch=koharu_auto_launch,
+            koharu_mcp_url=koharu_mcp_url,
             daemon_idle_timeout=daemon_idle_timeout,
             multimodal=multimodal,
             mode=mode,

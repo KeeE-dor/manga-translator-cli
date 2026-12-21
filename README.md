@@ -107,6 +107,14 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --kohar
 cli-anything-koharu --json doctor
 cli-anything-koharu --json project status
 
+# 3d. 白底引导图回传引擎（--engine roundtrip，适配 Folirina MIT 算法，零 API 费用）
+# - 全自动 CDP 模式：自动导出白底引导图 -> 经本机 Chrome CDP 上传至网页端 Gemini 并回收出图 -> SIFT+RANSAC 对齐并局部无损贴回原图
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine roundtrip --via cdp --cdp-site gemini --preset chinese_png
+# - 半自动手动模式：仅导出白底引导图与 prompt.txt，手动拖进 Gemini 网页端保存回传图后执行 roundtrip apply
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine roundtrip --via manual
+manga-translator-cli --json roundtrip export "D:\manga\ch01" --detector auto
+manga-translator-cli --json roundtrip apply "D:\manga\ch01" --returned-dir "D:\manga\ch01\manga_translator_work\roundtrip\02_returned" --preset chinese_png
+
 # 4. 查看与修改全部引擎参数（无需打开桌面端）
 manga-translator-cli config list-params --section detector
 manga-translator-cli config engine-set detector.detector koharu_layout_highres

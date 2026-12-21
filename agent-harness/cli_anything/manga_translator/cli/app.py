@@ -285,6 +285,8 @@ def repl(state: _CliState) -> None:
         "style list-presets|apply-preset": "Manage saved editor style presets",
         "render inpaint|run|presets": "Inpaint and render final pages",
         "pipeline run": "Run full extract -> translate -> render pipeline",
+        "roundtrip export": "Export white-background guide images for Gemini image roundtrip",
+        "roundtrip apply": "Align returned Gemini images (SIFT+RANSAC) and composite onto originals",
         "session status|undo|redo|history": "Inspect session undo/redo stack",
         "help": "Show this help message",
         "quit / exit": "Exit the REPL",

@@ -45,7 +45,7 @@ SECTION_LABELS: dict[str, tuple[str, str]] = {
 FIELD_META_ZH: dict[str, tuple[str, str]] = {
     # agent_cli
     "agent_cli.engine": ("图像引擎后端", "视觉检测、去字修复与嵌字渲染后端，默认 mtu（动态读取 engines.registry 已注册引擎）"),
-    "agent_cli.via": ("翻译通道", "唯一翻译模式开关：agent（Agent 自翻）、gemlatch（网页 Gemini）、cdp（多站点直连 CDP）、api（直连 API）"),
+    "agent_cli.via": ("翻译通道", "唯一翻译模式开关：agent（Agent 自翻）、gemlatch（网页 Gemini）、cdp（多站点直连 CDP）、api（直连 API）、manual（roundtrip 手动导图/回传）"),
     "agent_cli.concurrent": ("流水线并发", "提取与翻译阶段并发执行"),
     "agent_cli.batch_pages": ("每批页数", "每次翻译批次打包多少页"),
     "agent_cli.batch_regions": ("每批文本块上限", "单批最多包含多少个文本区域"),
@@ -83,6 +83,7 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "agent_cli.koharu_bridge_port": ("Koharu 桥接端口", "bridge 模式下本地 127.0.0.1 OpenAI 兼容桥接监听端口，默认 18787"),
     "agent_cli.koharu_bin": ("Koharu 可执行文件", "koharu.exe 路径，留空自动探测常见安装目录或环境变量 KOHARU_BIN"),
     "agent_cli.koharu_auto_launch": ("Koharu 自动拉起", "启用后自动覆写配置、拉起/重启 Koharu 并传入图片，结束时无条件恢复原配置"),
+    "agent_cli.roundtrip_detector": ("Roundtrip 检测器", "白底引导图文本检测来源：auto（优先 Koharu MCP，失败回退 MTU）、koharu、mtu"),
     # detector
     "detector.detector": ("检测模型", "气泡/文字框检测后端"),
     "detector.detection_size": ("检测分辨率", "检测前缩放到的目标尺寸，常用 1536 / 2048"),
@@ -168,11 +169,12 @@ QUICK_KEYS: tuple[str, ...] = (
 )
 
 CLI_CHOICES: dict[str, list[str]] = {
-    "via": ["agent", "gemlatch", "cdp", "api"],
+    "via": ["agent", "gemlatch", "cdp", "api", "manual"],
     "cdp_site": ["auto", "gemini", "chatgpt", "claude", "aistudio", "deepseek", "qwen"],
     "preset": list(EXPORT_PRESETS.keys()),
     "log_detail": ["standard", "detailed", "full"],
     "koharu_mode": ["bridge", "external"],
+    "roundtrip_detector": ["auto", "koharu", "mtu"],
 }
 
 

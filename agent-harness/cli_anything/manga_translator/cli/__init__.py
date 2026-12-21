@@ -10,6 +10,7 @@ from cli_anything.manga_translator.cli import (
     cmd_config,
     cmd_pipeline,
     cmd_project,
+    cmd_roundtrip,
     cmd_translate,
 )
 from cli_anything.manga_translator.cli.app import (
@@ -49,6 +50,7 @@ from cli_anything.manga_translator.cli.cmd_project import (
     style,
     text,
 )
+from cli_anything.manga_translator.cli.cmd_roundtrip import roundtrip
 from cli_anything.manga_translator.cli.cmd_translate import (
     translate,
 )
@@ -72,6 +74,7 @@ __all__ = [
     "cmd_config",
     "cmd_pipeline",
     "cmd_project",
+    "cmd_roundtrip",
     "cmd_translate",
     "config",
     "doctor_cmd",
@@ -85,6 +88,7 @@ __all__ = [
     "region",
     "render",
     "repl",
+    "roundtrip",
     "session",
     "style",
     "text",

@@ -8,6 +8,7 @@ from cli_anything.manga_translator.contracts.models import EngineCapabilities
 from cli_anything.manga_translator.contracts.protocols import EngineBackend
 from cli_anything.manga_translator.engines.koharu.engine import KoharuEngine
 from cli_anything.manga_translator.engines.mtu.engine import MtuEngine
+from cli_anything.manga_translator.engines.roundtrip.engine import RoundtripEngine
 
 _ENGINE_REGISTRY: dict[str, Callable[..., Any]] = {}
 _ENGINE_CAPABILITIES: dict[str, EngineCapabilities] = {}
@@ -74,6 +75,13 @@ register_engine(
     "koharu",
     KoharuEngine,
     capabilities=KoharuEngine.CAPABILITIES,
+)
+
+
+register_engine(
+    "roundtrip",
+    RoundtripEngine,
+    capabilities=RoundtripEngine.CAPABILITIES,
 )
 
 

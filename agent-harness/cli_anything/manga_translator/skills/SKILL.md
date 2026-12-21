@@ -94,6 +94,20 @@ manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode e
 cli-anything-koharu --json doctor
 ```
 
+## White-Guide Image Roundtrip Engine (`--engine roundtrip`)
+
+Zero-API-cost image-roundtrip backend (adapted from Folirina MIT algorithm): exports white-background guide images (copying only text-region context boxes and drawing red L-corners strictly outside open floating text), sends them to Gemini Web via `--via cdp` (or `--via manual`), aligns returned images with SIFT+RANSAC (or resize fallback), and composites translated patches directly onto the original HD artwork with 100% lossless preservation outside text boxes. Only `--via cdp` and `--via manual` are supported.
+
+```bash
+# Automated CDP mode (exports guides -> Gemini Web image roundtrip via CDP -> SIFT+RANSAC direct composite)
+manga-translator-cli --json pipeline run "<dir>" --engine roundtrip --via cdp --cdp-site gemini --preset chinese_png
+
+# Manual mode (exports guides + prompt.txt, then apply returned images later)
+manga-translator-cli --json pipeline run "<dir>" --engine roundtrip --via manual
+manga-translator-cli --json roundtrip export "<dir>" --detector auto
+manga-translator-cli --json roundtrip apply "<dir>" --returned-dir "<dir>/manga_translator_work/roundtrip/02_returned" --preset chinese_png
+```
+
 ## Full Engine Parameters on CLI (No Desktop UI Needed)
 
 Every vision, OCR, inpainting, rendering, upscaling, colorization, and post-processing parameter from `manga_translator.config.Config` can be inspected, persisted, or overridden per command:

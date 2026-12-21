@@ -452,3 +452,9 @@ from cli_anything.manga_translator.tests.helpers import (
 from cli_anything.manga_translator.tests.helpers import (
     _write_page_json as _write_page_json,
 )
+from cli_anything.manga_translator.tests.cases_roundtrip import (
+    test_roundtrip_filename_matching as test_roundtrip_filename_matching,
+    test_roundtrip_guide_generation_and_red_corners as test_roundtrip_guide_generation_and_red_corners,
+    test_roundtrip_pipeline_cdp_mock_and_manual_cli as test_roundtrip_pipeline_cdp_mock_and_manual_cli,
+    test_roundtrip_sift_align_and_direct_composite_lossless as test_roundtrip_sift_align_and_direct_composite_lossless,
+)
