@@ -179,6 +179,9 @@ CLI_CHOICES: dict[str, list[str]] = {
 def _get_cli_choices() -> dict[str, list[str]]:
     """Return static CLI choices merged with dynamic ``engines.registry.list_engines()``."""
     choices = {k: list(v) for k, v in CLI_CHOICES.items()}
+    from cli_anything.manga_translator.translators.registry import pipeline_modes
+
+    choices["via"] = list(dict.fromkeys([*choices["via"], *pipeline_modes()]))
     engines = list_engines()
     choices["engine"] = engines if engines else ["mtu"]
     return choices

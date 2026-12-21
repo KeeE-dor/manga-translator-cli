@@ -32,6 +32,38 @@ cd manga-translator-cli
 manga-translator-cli doctor --no-gemlatch
 ```
 
+### 按引擎安装与打包
+
+Windows 默认使用 Full。可用 `-ShowPlan` 查看组件清单，不会安装依赖或创建打包目录。
+
+| EngineProfile | 安装组件 | 默认虚拟环境 |
+| --- | --- | --- |
+| Full | CLI、MTU、Koharu 客户端 | .venv |
+| MTU | CLI、MTU | .venv |
+| Koharu | CLI、Koharu 客户端，另需可运行的 Koharu | .venv-koharu |
+| Lite | CLI、项目与文本工具，无本地图像引擎 | .venv-lite |
+
+```powershell
+.\install.ps1 -EngineProfile Lite -ShowPlan
+.\install.ps1 -EngineProfile Koharu
+.\.venv-koharu\Scripts\manga-translator-cli.exe --help
+.\build_portable.ps1 -EngineProfile Koharu -EnvDir D:\envs\koharu-python -Format dir
+```
+
+已有配置会保留。切换到 Koharu 时请显式传入 `--engine koharu`。旧参数 `-CliOnly` 继续使用 .venv 和两个 harness，不能与 `-EngineProfile` 同用。便携版会复制源 Python 环境，请使用根目录有 python.exe 的独立环境。Lite 和 Koharu 需要不含 Torch 的源环境，不支持打包 MTU 模型。
+
+### 调度与兼容性
+
+- 引擎的原生翻译、Agent 桥接、OpenAI 桥接、外部编辑由 `pipeline/strategy.py` 根据能力和运行选项选择。使用 MTU 工作文件协议的引擎可声明 `uses_project_artifacts`。
+- 并发调度由 `pipeline/concurrent_runner.py` 负责，批次与重试规则位于 `pipeline/batching.py`，渠道连接位于 `pipeline/transport.py`。CDP 的阶段结果使用 `stages.translate_cdp`。
+- 两套守护进程共用 `infra/lifecycle.py`。项目与译文操作保留 `core/project.py` 和 `core/manifest.py` 导入路径。界面参数、辅助文件和模板分别位于 `ui/config_schema.py`、`ui/config_files.py`、`ui/config_template.py`。
+- 测试入口 `tests/test_core.py` 汇集各主题的 `cases_*.py`。新增并发及模块边界测试在 `tests/test_concurrent.py`。从仓库根目录执行以下命令，真实 Koharu 集成测试还需要运行中的服务和 `KOHARU_LIVE_TEST=1`。
+
+```powershell
+$env:PYTHONPATH = "$PWD\agent-harness;$PWD\koharu-harness;$PWD"
+python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py agent-harness/cli_anything/manga_translator/tests/test_concurrent.py koharu-harness/cli_anything/koharu/tests -q
+```
+
 ## 接入 AI Agent
 
 将仓库中的 `skills/manga-translator-cli/SKILL.md` 复制或导入到你使用的 AI Agent（如 WorkBuddy、Antigravity、Cursor、Claude Code 等）的技能目录即可用自然语言直接指挥翻译。
@@ -105,7 +137,7 @@ manga-translator-cli --json --project "D:\manga\ch01\manga_translator_work\cli_p
 ### 扩展自定义引擎或翻译器
 
 1. **新增引擎后端（`EngineBackend`）**：在 `engines/<name>/` 中实现 `contracts.protocols.EngineBackend`（`extract`、`inpaint`、`render`、`check_health` 等方法），并在 `engines/registry.py` 中调用 `register_engine("<name>", factory, capabilities=...)` 注册；之后即可通过 `--engine <name>` 或 `config cli-set engine <name>` 使用，并自动出现在 `doctor` 体检与 `config ui` 选项中。
-2. **新增翻译后端（`TranslatorBackend`）**：在 `translators/` 中实现 `contracts.protocols.TranslatorBackend` 并在 `translators/registry.py` 注册，即可无缝接入 `--via <name>` 与三路并发流水线。
+2. **新增翻译器** 在 CLI 命令加载前通过 `register_translator` 注册 `TranslatorBackend`，明确设置 `TranslatorCapabilities(supports_concurrent=True, name=...)` 以接入 MTU 并发路径。自定义串行、Agent 交互或桥接协议需要独立适配。
 
 ## 打包绿色便携版
 

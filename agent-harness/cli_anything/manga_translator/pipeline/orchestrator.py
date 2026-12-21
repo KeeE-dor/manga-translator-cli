@@ -844,6 +844,7 @@ def run_pipeline(
     }
 
     cmd_elapsed_ms: Optional[float] = None
+
     def translate_cmd_stage():
         nonlocal cmd_elapsed_ms
         if not translate_cmd:
@@ -903,6 +904,26 @@ def run_pipeline(
 
         apply_res = apply_translations(project, cmd_patch, keep_original_txt=False)
         summary["stages"]["apply"] = apply_res
+
+    def record_translation(trans_res: dict[str, Any], **details: Any) -> None:
+        summary["stages"][f"translate_{mode}"] = {
+            **details,
+            "batches": trans_res["batches"],
+            "translated_dedup": trans_res["translated_dedup"],
+            "translated_regions": trans_res["translated_regions"],
+            "missing": trans_res["missing"],
+            "skipped_batches": trans_res.get("skipped_batches", []),
+            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
+            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
+            "log_file": trans_res.get("log_file", ""),
+        }
+        summary["log_file"] = trans_res.get("log_file", "")
+
+        options = {"postprocess": True} if mode in {"api", "cdp"} else {}
+        summary["stages"]["apply"] = apply_translations(
+            project, trans_res["patch"], keep_original_txt=False, **options
+        )
+
     def translate_api():
         from cli_anything.manga_translator.translators.api import translate_via_api
 
@@ -928,22 +949,39 @@ def run_pipeline(
             api_base=api_base,
             context_size=context_size,
         )
-        summary["stages"]["translate_api"] = {
-            "provider": trans_res["provider"],
-            "model": trans_res["model"],
-            "batches": trans_res["batches"],
-            "translated_dedup": trans_res["translated_dedup"],
-            "translated_regions": trans_res["translated_regions"],
-            "missing": trans_res["missing"],
-            "skipped_batches": trans_res.get("skipped_batches", []),
-            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
-            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
-            "log_file": trans_res.get("log_file", ""),
-        }
-        summary["log_file"] = trans_res.get("log_file", "")
+        record_translation(trans_res, provider=trans_res["provider"], model=trans_res["model"])
 
-        apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
-        summary["stages"]["apply"] = apply_res
+    def translate_gemlatch(**overrides: Any) -> None:
+        trans_res = translate_via_gemlatch(
+            project,
+            manifest,
+            target_lang=target_lang,
+            prompt_file=prompt_file,
+            batch_regions=batch_regions,
+            cdp_port=cdp_port,
+            port=port,
+            mention=mention,
+            web_model=web_model,
+            ui_mode=ui_mode,
+            timeout_sec=overrides.pop("timeout_sec", gemlatch_timeout_sec),
+            max_retries=max_retries,
+            gemlatch_bin=gemlatch_bin,
+            prompt_refresh_every=prompt_refresh_every,
+            semantic_linebreak=semantic_linebreak,
+            multimodal=multimodal,
+            skip_on_refusal=skip_on_refusal,
+            multimodal_max_size=multimodal_max_size,
+            delete_old_chat=delete_old_chat,
+            batch_pages=batch_pages,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
+            context_size=context_size,
+            **overrides,
+        )
+        record_translation(trans_res)
+
     def translate_cdp():
         from cli_anything.manga_translator.translators.cdp.protocol import (
             check_cdp_health,
@@ -975,93 +1013,10 @@ def run_pipeline(
             default_timeout_sec=gemlatch_timeout_sec or 240,
         )
 
-        trans_res = translate_via_gemlatch(
-            project,
-            manifest,
-            target_lang=target_lang,
-            prompt_file=prompt_file,
-            batch_regions=batch_regions,
-            cdp_port=cdp_port,
-            port=port,
-            mention=mention,
-            web_model=web_model,
-            ui_mode=ui_mode,
-            timeout_sec=int(gemlatch_timeout_sec or 240),
-            max_retries=max_retries,
-            gemlatch_bin=gemlatch_bin,
-            prompt_refresh_every=prompt_refresh_every,
-            semantic_linebreak=semantic_linebreak,
-            multimodal=multimodal,
-            skip_on_refusal=skip_on_refusal,
-            multimodal_max_size=multimodal_max_size,
-            delete_old_chat=delete_old_chat,
-            batch_pages=batch_pages,
-            glossary_file=glossary_file,
-            extract_glossary=extract_glossary,
-            save_glossary=save_glossary,
-            save_glossary_name=save_glossary_name,
-            context_size=context_size,
-            invoke_fn=_invoke_cdp_adapter,
-            skip_gateway_check=True,
+        translate_gemlatch(
+            timeout_sec=int(gemlatch_timeout_sec or 240), invoke_fn=_invoke_cdp_adapter, skip_gateway_check=True
         )
-        summary["stages"]["translate_cdp"] = {
-            "concurrent": False,
-            "cdp_site": cdp_site,
-            "batches": trans_res["batches"],
-            "translated_dedup": trans_res["translated_dedup"],
-            "translated_regions": trans_res["translated_regions"],
-            "missing": trans_res["missing"],
-            "skipped_batches": trans_res.get("skipped_batches", []),
-            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
-            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
-            "log_file": trans_res.get("log_file", ""),
-        }
-        summary["log_file"] = trans_res.get("log_file", "")
-
-        apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
-        summary["stages"]["apply"] = apply_res
-    def translate_gemlatch():
-        trans_res = translate_via_gemlatch(
-            project,
-            manifest,
-            target_lang=target_lang,
-            prompt_file=prompt_file,
-            batch_regions=batch_regions,
-            cdp_port=cdp_port,
-            port=port,
-            mention=mention,
-            web_model=web_model,
-            ui_mode=ui_mode,
-            timeout_sec=gemlatch_timeout_sec,
-            max_retries=max_retries,
-            gemlatch_bin=gemlatch_bin,
-            prompt_refresh_every=prompt_refresh_every,
-            semantic_linebreak=semantic_linebreak,
-            multimodal=multimodal,
-            skip_on_refusal=skip_on_refusal,
-            multimodal_max_size=multimodal_max_size,
-            delete_old_chat=delete_old_chat,
-            batch_pages=batch_pages,
-            glossary_file=glossary_file,
-            extract_glossary=extract_glossary,
-            save_glossary=save_glossary,
-            save_glossary_name=save_glossary_name,
-            context_size=context_size,
-        )
-        summary["stages"]["translate_gemlatch"] = {
-            "batches": trans_res["batches"],
-            "translated_dedup": trans_res["translated_dedup"],
-            "translated_regions": trans_res["translated_regions"],
-            "missing": trans_res["missing"],
-            "skipped_batches": trans_res.get("skipped_batches", []),
-            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
-            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
-            "log_file": trans_res.get("log_file", ""),
-        }
-        summary["log_file"] = trans_res.get("log_file", "")
-
-        apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False)
-        summary["stages"]["apply"] = apply_res
+        summary["stages"]["translate_cdp"].update(concurrent=False, cdp_site=cdp_site)
 
     handlers = {"cmd": translate_cmd_stage, "api": translate_api, "cdp": translate_cdp, "gemlatch": translate_gemlatch}
     early_result = handlers[mode]()

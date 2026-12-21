@@ -147,3 +147,19 @@ def test_portable_root_without_mtu(tmp_path, monkeypatch):
         path.touch()
     monkeypatch.setenv("MANGA_TRANSLATOR_HOME", str(tmp_path))
     assert find_repo_root() == tmp_path.resolve()
+
+
+def test_pipeline_modules_keep_layer_boundaries():
+    import ast
+    from pathlib import Path
+
+    package = Path(__file__).resolve().parents[1]
+    for name in ("pipeline/batching.py", "infra/lifecycle.py"):
+        tree = ast.parse((package / name).read_text(encoding="utf8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert not node.level and not (node.module or "").startswith("cli_anything")
+            if isinstance(node, ast.Import):
+                assert all(not alias.name.startswith("cli_anything") for alias in node.names)
+    runner = ast.parse((package / "pipeline/concurrent_runner.py").read_text(encoding="utf8"))
+    assert not any(isinstance(n, ast.Nonlocal) for n in ast.walk(runner))

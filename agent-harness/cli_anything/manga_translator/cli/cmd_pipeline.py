@@ -207,7 +207,7 @@ def pipeline_run(
     ]
     try:
         effective_via, _effective_self = validate_cli_mode_exclusivity(
-        allowed_modes=pipeline_modes(),
+            allowed_modes=pipeline_modes(),
             via=raw_via,
             self_translate=raw_self,
             via_from_cli=via_from_cli,

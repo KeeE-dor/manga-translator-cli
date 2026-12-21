@@ -7,6 +7,12 @@ description: "Standalone agent-native manga translation CLI (decoupled from desk
 
 Standalone agent-native manga translation CLI. It bundles the full vision/OCR/inpainting/offscreen-rendering engine independently of any desktop GUI or web server, exposes every engine parameter directly on the CLI, and outputs 100% MTU-compatible `manga_translator_work/` files so any translated chapter can be opened and edited directly in official `manga-translator-ui`.
 
+## Runtime selection and recovery
+
+Check the installed profile before running image stages. Full supports both engines. Lite provides project and text tools only. For Koharu use `--engine koharu` with its companion harness and server. On Windows inspect components with `.\install.ps1 -EngineProfile Koharu -ShowPlan` before installation.
+
+For concurrent jobs inspect top-level `ok`, `failed_pages`, `skipped_pages` and `qa_report`. Read CDP metrics from `stages.translate_cdp`. Resume the existing project with its original engine and page selection. Check `translate agent-status` before starting a new agent session.
+
 ## Agent Self-Translation Mode (Default, 3-Way Concurrent, Zero API Cost)
 
 ```bash

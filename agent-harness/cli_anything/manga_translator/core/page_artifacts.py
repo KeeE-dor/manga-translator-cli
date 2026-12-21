@@ -17,7 +17,11 @@ _NATURAL_CHUNK_RE = re.compile(r"(\d+)")
 
 def _natural_sort_key(path: Path) -> list[Any]:
     """Build a case-insensitive natural sort key splitting numeric runs as integers."""
-    text = path.name.lower()
+    return _natural_key(path.name)
+
+
+def _natural_key(text: str) -> list[Any]:
+    text = text.lower()
     return [int(part) if part.isdigit() else part for part in _NATURAL_CHUNK_RE.split(text)]
 
 
@@ -59,24 +63,17 @@ def scan_input_images(inputs: list[str]) -> list[Path]:
                     for d in dirnames
                     if d.lower() not in _SKIP_SUBDIRS or (current_path / d).resolve() == root_dir
                 ],
-                key=lambda name: [int(p) if p.isdigit() else p.lower() for p in _NATURAL_CHUNK_RE.split(name)],
+                key=_natural_key,
             )
             for fname in sorted(
                 filenames,
-                key=lambda name: [int(p) if p.isdigit() else p.lower() for p in _NATURAL_CHUNK_RE.split(name)],
+                key=_natural_key,
             ):
                 candidate = current_path / fname
                 if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
                     dir_images.append(candidate)
 
-        dir_images.sort(
-            key=lambda p: (
-                [
-                    int(x) if x.isdigit() else x.lower()
-                    for x in _NATURAL_CHUNK_RE.split(str(p.relative_to(root_dir)))
-                ]
-            )
-        )
+        dir_images.sort(key=lambda p: _natural_key(str(p.relative_to(root_dir))))
         for img in dir_images:
             _add_if_image(img)
 
