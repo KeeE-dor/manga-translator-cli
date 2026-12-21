@@ -199,6 +199,7 @@ def _run_generic_engine_pipeline(
     multimodal: bool = False,
     koharu_bin: Optional[str] = None,
     koharu_auto_launch: bool = True,
+    daemon_idle_timeout: int = 600,
     config_overrides: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
@@ -208,13 +209,18 @@ def _run_generic_engine_pipeline(
         and engine_backend.capabilities().supports_builtin_translate
         and hasattr(engine_backend, "run_builtin_pipeline")
     )
-    if not is_builtin_dispatch and mode == "agent":
+    is_agent_bridge_dispatch = (
+        mode == "agent"
+        and engine_backend.capabilities().supports_agent_bridge
+        and hasattr(engine_backend, "start_agent_bridge_session")
+    )
+    if not is_builtin_dispatch and not is_agent_bridge_dispatch and mode == "agent":
         raise ValueError(
             f"Translation mode 'agent' (--self-translate) is not supported with engine '{engine_backend.name}' "
             "in `pipeline run`. Use `--engine mtu`, run `extract run` / `text export` / `text import` / `render run`, "
             "or run with `--via cdp|gemlatch|api|cmd`."
         )
-    if not is_builtin_dispatch and mode not in {"cmd", "cdp", "gemlatch", "api"}:
+    if not is_builtin_dispatch and not is_agent_bridge_dispatch and mode not in {"cmd", "cdp", "gemlatch", "api"}:
         raise ValueError(
             f"Unsupported translation mode '{mode}' for engine '{engine_backend.name}'. "
             "Expected cmd, cdp, gemlatch, or api."
@@ -245,6 +251,28 @@ def _run_generic_engine_pipeline(
         if isinstance(builtin_summary, dict):
             builtin_summary.setdefault("via", "builtin")
         return builtin_summary
+
+    if is_agent_bridge_dispatch:
+        agent_summary = engine_backend.start_agent_bridge_session(
+            project,
+            image_paths=image_paths,
+            target_lang=target_lang,
+            inpaint=inpaint,
+            no_render=no_render,
+            output_dir=output_dir,
+            save_to_chinese_dir=effective_chinese,
+            output_format=effective_format or "png",
+            bridge_port=koharu_bridge_port,
+            timeout_sec=timeout_sec,
+            daemon_idle_timeout=daemon_idle_timeout,
+            prompt_file=prompt_file,
+            multimodal=multimodal,
+            auto_launch=koharu_auto_launch,
+            koharu_bin=koharu_bin,
+        )
+        if isinstance(agent_summary, dict):
+            agent_summary.setdefault("via", "agent")
+        return agent_summary
 
     summary: dict[str, Any] = {
         "ok": True,
@@ -632,6 +660,7 @@ def run_pipeline(
             koharu_bridge_port=koharu_bridge_port,
             koharu_bin=koharu_bin,
             koharu_auto_launch=koharu_auto_launch,
+            daemon_idle_timeout=daemon_idle_timeout,
             multimodal=multimodal,
             mode=mode,
             target_lang=target_lang,

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -10,6 +14,10 @@ from cli_anything.manga_translator.contracts.models import (
     EngineCapabilities,
     HealthStatus,
     TextBlock,
+)
+from cli_anything.manga_translator.engines.koharu.agent_daemon import (
+    http_agent_request,
+    spawn_koharu_agent_daemon,
 )
 from cli_anything.manga_translator.engines.koharu.launcher import (
     KoharuConfigOverlay,
@@ -591,6 +599,7 @@ class KoharuEngine:
         supports_inpaint_stage=True,
         supports_external_edit=True,
         supports_openai_bridge=True,
+        supports_agent_bridge=True,
         output_formats=("png", "jpg", "jpeg", "webp", "avif", "jxl", "psd", "cbz", "pdf"),
     )
 
@@ -603,6 +612,7 @@ class KoharuEngine:
         koharu_bin: Optional[str] = None,
         auto_launch: bool = True,
         auto_configure_bridge: bool = True,
+        koharu_config_path: Optional[str | Path] = None,
     ) -> None:
         self.mcp_url: str = str(
             mcp_url or os.environ.get("KOHARU_MCP_URL") or DEFAULT_KOHARU_MCP_URL
@@ -613,6 +623,8 @@ class KoharuEngine:
         self.koharu_bin: Optional[str] = koharu_bin
         self.auto_launch: bool = bool(auto_launch)
         self.auto_configure_bridge: bool = bool(auto_configure_bridge)
+        raw_cfg = koharu_config_path or os.environ.get("KOHARU_CONFIG_PATH")
+        self.koharu_config_path: Optional[Path] = Path(raw_cfg).expanduser() if raw_cfg else None
 
     def capabilities(self) -> EngineCapabilities:
         return self.CAPABILITIES
@@ -1042,6 +1054,401 @@ class KoharuEngine:
             "koharu_mode": "builtin",
             "page_ids": target_page_ids,
             "stages": stage_summary,
+        }
+
+    @staticmethod
+    def _agent_work_dir(project: dict[str, Any]) -> Path:
+        pages = project.get("pages") or []
+        if pages and pages[0].get("image_path"):
+            return Path(pages[0]["image_path"]).expanduser().resolve().parent / "manga_translator_work"
+        proj_path = project.get("project_path")
+        if proj_path:
+            return Path(proj_path).expanduser().resolve().parent
+        return Path.cwd() / "manga_translator_work"
+
+    @classmethod
+    def _agent_session_path(cls, project: dict[str, Any]) -> Path:
+        return cls._agent_work_dir(project) / "agent_session.json"
+
+    @classmethod
+    def _load_agent_session(cls, project: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+        session_path = cls._agent_session_path(project)
+        if not session_path.is_file():
+            raise FileNotFoundError(
+                f"No active Koharu Agent session found at {session_path}. "
+                "Start one with: pipeline run <dir> --engine koharu --via agent"
+            )
+        data = json.loads(session_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Corrupted Agent session file: {session_path}")
+        return session_path, data
+
+    @classmethod
+    def _cleanup_agent_session_files(cls, project: dict[str, Any], *, keep_batches: bool = False) -> None:
+        work_dir = cls._agent_work_dir(project)
+        for name in (
+            "agent_session.json",
+            "koharu_agent_ready.json",
+            "koharu_agent_daemon_config.json",
+        ):
+            p = work_dir / name
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        if not keep_batches:
+            batches_dir = work_dir / "agent_batches"
+            if batches_dir.is_dir():
+                shutil.rmtree(batches_dir, ignore_errors=True)
+
+    @staticmethod
+    def _format_agent_pending_response(
+        pending_resp: dict[str, Any],
+        *,
+        session_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        status = str(pending_resp.get("status") or "idle")
+        pending = pending_resp.get("pending")
+        exported_files = list(pending_resp.get("exported_files") or [])
+        total_batches = int(pending_resp.get("total_batches") or session_data.get("total_pages") or 0)
+        batch_index = int(pending_resp.get("batch_index") or 0)
+
+        if isinstance(pending, dict):
+            return {
+                "ok": True,
+                "engine": "koharu",
+                "via": "agent",
+                "self_translate": True,
+                "status": "awaiting_agent_translation",
+                "batch_index": int(pending.get("batch_index") or batch_index or 1),
+                "total_batches": int(pending.get("total_batches") or total_batches),
+                "task_id": pending.get("task_id"),
+                "source_tsv_file": str(pending.get("source_tsv_file") or ""),
+                "source_json_file": str(pending.get("source_json_file") or ""),
+                "source_tsv": str(pending.get("source_tsv") or ""),
+                "source_json": dict(pending.get("source_json") or {}),
+                "expected_keys": list(pending.get("expected_keys") or []),
+                "next_command": "manga-translator-cli --json translate agent-submit <translated_file_or_dash>",
+                "exported_files": exported_files,
+                "bridge_url": session_data.get("bridge_url"),
+                "pid": session_data.get("pid"),
+            }
+
+        is_ok = status == "completed"
+        return {
+            "ok": is_ok,
+            "engine": "koharu",
+            "via": "agent",
+            "self_translate": True,
+            "status": status,
+            "batch_index": total_batches if status == "completed" else batch_index,
+            "total_batches": total_batches,
+            "task_id": None,
+            "source_tsv_file": "",
+            "source_json_file": "",
+            "source_tsv": "",
+            "source_json": {},
+            "expected_keys": [],
+            "next_command": "",
+            "exported_files": exported_files,
+            "error": pending_resp.get("error"),
+            "bridge_url": session_data.get("bridge_url"),
+            "pid": session_data.get("pid"),
+        }
+
+    def start_agent_bridge_session(
+        self,
+        project: dict[str, Any],
+        *,
+        image_paths: list[str],
+        target_lang: str = "CHS",
+        inpaint: bool = True,
+        no_render: bool = False,
+        output_dir: Optional[str] = None,
+        save_to_chinese_dir: bool = True,
+        output_format: str = "png",
+        bridge_port: Optional[int] = None,
+        timeout_sec: int = 3600,
+        daemon_idle_timeout: int = 600,
+        prompt_file: Optional[str] = None,
+        multimodal: bool = False,
+        auto_launch: Optional[bool] = None,
+        koharu_bin: Optional[str] = None,
+        koharu_config_path: Optional[Path] = None,
+    ) -> dict[str, Any]:
+        """Start background Koharu agent bridge daemon and wait for the first translation batch."""
+        if not image_paths:
+            raise ValueError("image_paths must be non-empty for Koharu agent bridge session.")
+
+        work_dir = self._agent_work_dir(project)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        batches_dir = work_dir / "agent_batches"
+        ready_file = work_dir / "koharu_agent_ready.json"
+        if ready_file.is_file():
+            try:
+                ready_file.unlink()
+            except OSError:
+                pass
+
+        eff_port = self.bridge_port if bridge_port is None else int(bridge_port)
+        eff_auto_launch = self.auto_launch if auto_launch is None else bool(auto_launch)
+        eff_koharu_bin = koharu_bin if koharu_bin is not None else self.koharu_bin
+        eff_cfg_path = koharu_config_path if koharu_config_path is not None else self.koharu_config_path
+        norm_paths = [_norm_image_key(p) for p in image_paths]
+        token = uuid.uuid4().hex
+
+        daemon_cfg: dict[str, Any] = {
+            "mcp_url": self.mcp_url,
+            "bridge_port": eff_port,
+            "token": token,
+            "image_paths": norm_paths,
+            "target_lang": target_lang,
+            "inpaint": bool(inpaint),
+            "no_render": bool(no_render),
+            "output_dir": str(output_dir) if output_dir else None,
+            "save_to_chinese_dir": bool(save_to_chinese_dir),
+            "output_format": str(output_format or "png"),
+            "timeout_sec": int(timeout_sec),
+            "daemon_idle_timeout": int(daemon_idle_timeout),
+            "prompt_file": str(prompt_file) if prompt_file else None,
+            "multimodal": bool(multimodal),
+            "auto_launch": eff_auto_launch,
+            "auto_configure_bridge": bool(self.auto_configure_bridge),
+            "koharu_bin": str(eff_koharu_bin) if eff_koharu_bin else None,
+            "koharu_config_path": str(eff_cfg_path) if eff_cfg_path else None,
+            "batches_dir": str(batches_dir),
+            "ready_file": str(ready_file),
+        }
+
+        pid = spawn_koharu_agent_daemon(daemon_cfg, work_dir)
+
+        ready_deadline = time.monotonic() + min(float(timeout_sec), 30.0)
+        ready_info: Optional[dict[str, Any]] = None
+        while time.monotonic() < ready_deadline:
+            if ready_file.is_file():
+                try:
+                    parsed = json.loads(ready_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and parsed.get("bridge_url"):
+                        ready_info = parsed
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+
+        if ready_info is None:
+            raise RuntimeError(
+                f"Koharu agent bridge daemon (pid={pid}) did not become ready within timeout."
+            )
+
+        bridge_url = str(ready_info["bridge_url"])
+        actual_port = int(ready_info.get("port") or eff_port)
+        session_data: dict[str, Any] = {
+            "engine": "koharu",
+            "via": "agent",
+            "pid": pid,
+            "bridge_url": bridge_url,
+            "bridge_port": actual_port,
+            "token": token,
+            "mcp_url": self.mcp_url,
+            "total_pages": len(norm_paths),
+            "target_lang": target_lang,
+            "output_dir": str(output_dir) if output_dir else None,
+            "batches_dir": str(batches_dir),
+            "session_started_at": time.time(),
+        }
+        session_path = self._agent_session_path(project)
+        tmp_session = session_path.with_suffix(".json.tmp")
+        tmp_session.write_text(json.dumps(session_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_session.replace(session_path)
+
+        wait_deadline = time.monotonic() + min(float(timeout_sec), 180.0)
+        last_resp: dict[str, Any] = {"status": "starting", "pending": None}
+        while time.monotonic() < wait_deadline:
+            last_resp = http_agent_request(bridge_url, "/agent/pending", token, method="GET", timeout=15.0)
+            if last_resp.get("pending") is not None:
+                return self._format_agent_pending_response(last_resp, session_data=session_data)
+            if last_resp.get("status") in {"completed", "error", "aborted"}:
+                self._cleanup_agent_session_files(project, keep_batches=True)
+                return self._format_agent_pending_response(last_resp, session_data=session_data)
+            time.sleep(0.05)
+
+        raise TimeoutError(
+            f"Timed out waiting for Koharu agent bridge first batch (last status={last_resp.get('status')})."
+        )
+
+    def get_agent_bridge_batch(self, project: dict[str, Any]) -> dict[str, Any]:
+        """Return the current pending translation batch from the running Koharu agent daemon."""
+        _session_path, session_data = self._load_agent_session(project)
+        resp = http_agent_request(
+            str(session_data["bridge_url"]),
+            "/agent/pending",
+            str(session_data["token"]),
+            method="GET",
+            timeout=15.0,
+        )
+        if resp.get("status") in {"completed", "error", "aborted"}:
+            self._cleanup_agent_session_files(project, keep_batches=True)
+        return self._format_agent_pending_response(resp, session_data=session_data)
+
+    def submit_agent_bridge_batch(
+        self,
+        project: dict[str, Any],
+        raw_text: str,
+        *,
+        skip_missing: bool = False,
+    ) -> dict[str, Any]:
+        """Submit Agent translation for the active Koharu batch and wait for next batch or completion."""
+        _session_path, session_data = self._load_agent_session(project)
+        bridge_url = str(session_data["bridge_url"])
+        token = str(session_data["token"])
+
+        before = http_agent_request(bridge_url, "/agent/pending", token, method="GET", timeout=15.0)
+        if before.get("pending") is None:
+            if before.get("status") in {"completed", "error", "aborted"}:
+                self._cleanup_agent_session_files(project, keep_batches=True)
+            return self._format_agent_pending_response(before, session_data=session_data)
+
+        current_pending = before["pending"]
+        current_tid = str(current_pending["task_id"])
+
+        submit_resp = http_agent_request(
+            bridge_url,
+            "/agent/submit",
+            token,
+            method="POST",
+            payload={
+                "task_id": current_tid,
+                "raw_text": raw_text,
+                "skip_missing": bool(skip_missing),
+            },
+            timeout=15.0,
+        )
+
+        if not submit_resp.get("ok"):
+            return {
+                "ok": False,
+                "engine": "koharu",
+                "via": "agent",
+                "self_translate": True,
+                "status": str(submit_resp.get("status") or "missing_keys"),
+                "error": submit_resp.get("error") or "missing_keys",
+                "message": submit_resp.get("message") or "",
+                "batch_index": int(current_pending.get("batch_index") or 1),
+                "total_batches": int(current_pending.get("total_batches") or session_data.get("total_pages") or 0),
+                "task_id": current_tid,
+                "source_tsv_file": str(current_pending.get("source_tsv_file") or ""),
+                "source_json_file": str(current_pending.get("source_json_file") or ""),
+                "source_tsv": str(current_pending.get("source_tsv") or ""),
+                "source_json": dict(current_pending.get("source_json") or {}),
+                "expected_keys": list(current_pending.get("expected_keys") or []),
+                "missing_keys": list(submit_resp.get("missing_keys") or []),
+                "next_command": "manga-translator-cli --json translate agent-submit <translated_file_or_dash>",
+                "exported_files": [],
+            }
+
+        wait_deadline = time.monotonic() + 180.0
+        while time.monotonic() < wait_deadline:
+            after = http_agent_request(bridge_url, "/agent/pending", token, method="GET", timeout=15.0)
+            nxt = after.get("pending")
+            if isinstance(nxt, dict) and str(nxt.get("task_id") or "") != current_tid:
+                return self._format_agent_pending_response(after, session_data=session_data)
+            if after.get("status") in {"completed", "error", "aborted"}:
+                self._cleanup_agent_session_files(project, keep_batches=True)
+                return self._format_agent_pending_response(after, session_data=session_data)
+            time.sleep(0.05)
+
+        raise TimeoutError(
+            f"Timed out waiting for next Koharu batch or completion after submitting task '{current_tid}'."
+        )
+
+    def get_agent_bridge_status(self, project: dict[str, Any]) -> dict[str, Any]:
+        """Query live Koharu agent bridge daemon status."""
+        session_path = self._agent_session_path(project)
+        if not session_path.is_file():
+            return {
+                "ok": True,
+                "engine": "koharu",
+                "via": "agent",
+                "self_translate": True,
+                "active_session": False,
+                "daemon_running": False,
+                "status": "idle",
+                "batch_index": 0,
+                "current_batch_index": 0,
+                "total_batches": 0,
+                "completed_pages": 0,
+                "exported_files": [],
+                "session_file": str(session_path),
+            }
+
+        session_data = json.loads(session_path.read_text(encoding="utf-8"))
+        try:
+            daemon_status = http_agent_request(
+                str(session_data["bridge_url"]),
+                "/agent/status",
+                str(session_data["token"]),
+                method="GET",
+                timeout=10.0,
+            )
+            daemon_running = True
+        except Exception as exc:
+            daemon_status = {"status": "unreachable", "error": str(exc)}
+            daemon_running = False
+
+        batch_idx = int(daemon_status.get("batch_index") or 0)
+        total_batches = int(daemon_status.get("total_batches") or session_data.get("total_pages") or 0)
+        return {
+            "ok": True,
+            "engine": "koharu",
+            "via": "agent",
+            "self_translate": True,
+            "active_session": True,
+            "daemon_running": daemon_running,
+            "status": str(daemon_status.get("status") or "unknown"),
+            "batch_index": batch_idx,
+            "current_batch_index": batch_idx,
+            "total_batches": total_batches,
+            "completed_pages": int(daemon_status.get("completed_pages") or 0),
+            "exported_files": list(daemon_status.get("exported_files") or []),
+            "error": daemon_status.get("error"),
+            "bridge_url": session_data.get("bridge_url"),
+            "pid": session_data.get("pid"),
+            "session_file": str(session_path),
+            "daemon": daemon_status,
+        }
+
+    def abort_agent_bridge_session(
+        self,
+        project: dict[str, Any],
+        *,
+        save_glossary_override: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Abort the running Koharu agent bridge session and clean up temporary session files."""
+        _ = save_glossary_override
+        _session_path, session_data = self._load_agent_session(project)
+        daemon_abort: dict[str, Any] = {"ok": True, "status": "aborted"}
+        try:
+            daemon_abort = http_agent_request(
+                str(session_data["bridge_url"]),
+                "/agent/abort",
+                str(session_data["token"]),
+                method="POST",
+                payload={},
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+        self._cleanup_agent_session_files(project, keep_batches=False)
+        return {
+            "ok": True,
+            "engine": "koharu",
+            "via": "agent",
+            "self_translate": True,
+            "status": "aborted",
+            "aborted": True,
+            "saved_glossary_path": None,
+            "daemon": daemon_abort,
         }
 
 

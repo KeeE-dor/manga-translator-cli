@@ -63,6 +63,7 @@ class EngineCapabilities:
     supports_inpaint_stage: bool = True
     supports_external_edit: bool = False
     supports_openai_bridge: bool = False
+    supports_agent_bridge: bool = False
     output_formats: tuple[str, ...] = ("png", "jpg", "webp")
 
 

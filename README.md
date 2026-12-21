@@ -63,6 +63,8 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --engine mtu --via agen
 # 3c. 使用 Koharu 0.127.x 引擎（--engine koharu，install.ps1 会自动安装 koharu-harness；手动安装：pip install -e ./koharu-harness）
 # - bridge 模式（默认）：复用 Koharu 原生提示词与 Placement 排版，由本地 127.0.0.1:18787/v1 OpenAI 兼容桥接转发给 cdp/gemlatch/api/cmd（支持自动临时覆写 ~/.koharu/config.toml 并在结束时恢复）
 manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --koharu-mode bridge --koharu-bridge-port 18787 --via cdp --cdp-site gemini --inpaint --preset chinese_png
+# - agent 模式（--via agent）：保留 Koharu 原生 Placement 排版，由后台桥接守护进程将每页转为 Compact TSV/JSON 交由当前 AI Agent 翻译，完全复用 translate agent-submit / agent-next / agent-status / agent-abort 协议并在结束时自动恢复 ~/.koharu/config.toml
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --via agent --inpaint --preset chinese_png
 # - builtin 模式：不启动本地桥接、不修改 ~/.koharu/config.toml，直接走 Koharu 自身配置的 LLM 完成 detect/recognize/inpaint/translate 与导出
 manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --via builtin --inpaint --preset chinese_png
 # - external 模式：由 CLI 逐阶段外部编排 Koharu MCP（extract -> 单批 Compact TSV 外部翻译 -> edit 写回 -> inpaint -> export）

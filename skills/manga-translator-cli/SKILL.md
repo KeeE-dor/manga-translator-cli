@@ -67,12 +67,16 @@ manga-translator-cli --json pipeline run "<dir>" --via api --inpaint --preset ch
 Uses `cli-anything-koharu` over Koharu's local Streamable HTTP MCP endpoint (default `http://127.0.0.1:7878/mcp`; installed automatically by `install.ps1` or manually via `pip install -e ./koharu-harness`):
 
 - **`bridge` mode (default)**: Reuses Koharu's native translation prompts and Placement layout engine by starting a loopback-only OpenAI-compatible bridge on `http://127.0.0.1:18787/v1` (model ID `manga-translator-bridge`) that forwards requests to `--via cdp|gemlatch|api|cmd`.
+- **`agent` mode (`--via agent`)**: Preserves Koharu's native Placement layout engine while letting the current AI Agent translate each page via a background loopback bridge daemon; reuses the exact `translate agent-submit` / `agent-next` / `agent-status` / `agent-abort` protocol (accepts Compact TSV or JSON replies) and restores `~/.koharu/config.toml` automatically on completion or abort.
 - **`builtin` mode (`--via builtin`)**: Runs Koharu's native `detect -> recognize -> [inpaint] -> translate` pipeline directly using Koharu's own configured LLM without starting a local bridge or modifying `~/.koharu/config.toml`.
 - **`external` mode (`--koharu-mode external`)**: Orchestrates Koharu stage-by-stage externally via MCP using single-batch Compact TSV (`extract -> translate -> edit -> inpaint -> export`).
 
 ```bash
 # Bridge mode (recommended: preserves Koharu native prompts and Placement)
 manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode bridge --koharu-bridge-port 18787 --via cdp --cdp-site gemini --inpaint --preset chinese_png
+
+# Agent self-translation mode (preserves Koharu Placement; reuse translate agent-submit/next/status/abort)
+manga-translator-cli --json pipeline run "<dir>" --engine koharu --via agent --inpaint --preset chinese_png
 
 # Builtin mode (uses Koharu's own configured LLM directly)
 manga-translator-cli --json pipeline run "<dir>" --engine koharu --via builtin --inpaint --preset chinese_png

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from cli_anything.manga_translator.engines.koharu.agent_daemon import (
+    KoharuAgentBridgeController,
+    agent_reply_to_koharu_json,
+    http_agent_request,
+    koharu_json_to_compact_tsv,
+    parse_koharu_source_json,
+    spawn_koharu_agent_daemon,
+)
 from cli_anything.manga_translator.engines.koharu.engine import (
     DEFAULT_KOHARU_MCP_URL,
     KoharuEngine,
@@ -22,12 +30,18 @@ from cli_anything.manga_translator.engines.koharu.openai_bridge import (
 __all__ = [
     "DEFAULT_KOHARU_BRIDGE_PORT",
     "DEFAULT_KOHARU_MCP_URL",
+    "KoharuAgentBridgeController",
     "KoharuConfigOverlay",
     "KoharuEngine",
     "KoharuOpenAiBridge",
     "KoharuSession",
+    "agent_reply_to_koharu_json",
     "ensure_koharu_ready",
     "find_koharu_binary",
+    "http_agent_request",
+    "koharu_json_to_compact_tsv",
     "map_target_lang_to_bcp47",
+    "parse_koharu_source_json",
     "patch_koharu_config_toml",
+    "spawn_koharu_agent_daemon",
 ]

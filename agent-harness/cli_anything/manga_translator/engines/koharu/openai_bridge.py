@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import json
 import re
 import tempfile
@@ -209,6 +210,7 @@ class KoharuOpenAiBridge:
         supports_continue_chat: bool = False,
         multimodal: bool = False,
         log_path: Optional[Path] = None,
+        agent_controller: Optional[Any] = None,
     ) -> None:
         self._translate_fn = translate_fn
         self.host: str = "127.0.0.1"
@@ -217,6 +219,7 @@ class KoharuOpenAiBridge:
         self.supports_continue_chat: bool = bool(supports_continue_chat)
         self.multimodal: bool = bool(multimodal)
         self.log_path: Optional[Path] = Path(log_path) if log_path is not None else None
+        self.agent_controller: Optional[Any] = agent_controller
 
         self._created_at: int = int(time.time())
         self._translate_lock = threading.Lock()
@@ -262,6 +265,42 @@ class KoharuOpenAiBridge:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _check_agent_token(self) -> bool:
+                ctrl = bridge.agent_controller
+                if ctrl is None:
+                    return False
+                expected = str(getattr(ctrl, "token", "") or "")
+                provided = str(self.headers.get("X-Agent-Token") or "")
+                if not expected or not hmac.compare_digest(provided, expected):
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "forbidden", "message": "Invalid X-Agent-Token."},
+                    )
+                    return False
+                return True
+
+            def _read_json_body(self) -> Optional[dict[str, Any]]:
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    content_length = 0
+                raw_body = self.rfile.read(max(0, content_length)).decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw_body) if raw_body.strip() else {}
+                except json.JSONDecodeError as exc:
+                    self._send_json(
+                        400,
+                        {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request"}},
+                    )
+                    return None
+                if not isinstance(parsed, dict):
+                    self._send_json(
+                        400,
+                        {"error": {"message": "JSON body must be an object.", "type": "invalid_request"}},
+                    )
+                    return None
+                return parsed
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
                 if path == "/health":
@@ -292,6 +331,16 @@ class KoharuOpenAiBridge:
                         },
                     )
                     return
+                if bridge.agent_controller is not None and path == "/agent/status":
+                    if not self._check_agent_token():
+                        return
+                    self._send_json(200, bridge.agent_controller.get_status())
+                    return
+                if bridge.agent_controller is not None and path == "/agent/pending":
+                    if not self._check_agent_token():
+                        return
+                    self._send_json(200, bridge.agent_controller.get_pending())
+                    return
                 self._send_json(
                     404,
                     {"error": {"message": f"Not found: {path}", "type": "not_found"}},
@@ -299,6 +348,26 @@ class KoharuOpenAiBridge:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
+                if bridge.agent_controller is not None and path == "/agent/submit":
+                    if not self._check_agent_token():
+                        return
+                    req_payload = self._read_json_body()
+                    if req_payload is None:
+                        return
+                    res = bridge.agent_controller.submit(
+                        task_id=req_payload.get("task_id"),
+                        raw_text=str(req_payload.get("raw_text") or ""),
+                        skip_missing=bool(req_payload.get("skip_missing", False)),
+                    )
+                    status_code = 200 if bool(res.get("ok")) else 400
+                    self._send_json(status_code, res)
+                    return
+                if bridge.agent_controller is not None and path == "/agent/abort":
+                    if not self._check_agent_token():
+                        return
+                    res = bridge.agent_controller.abort()
+                    self._send_json(200, res)
+                    return
                 if path != "/v1/chat/completions":
                     self._send_json(
                         404,
@@ -306,18 +375,8 @@ class KoharuOpenAiBridge:
                     )
                     return
 
-                try:
-                    content_length = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    content_length = 0
-                raw_body = self.rfile.read(max(0, content_length)).decode("utf-8", errors="replace")
-                try:
-                    req_payload = json.loads(raw_body) if raw_body.strip() else {}
-                except json.JSONDecodeError as exc:
-                    self._send_json(
-                        400,
-                        {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request"}},
-                    )
+                req_payload = self._read_json_body()
+                if req_payload is None:
                     return
 
                 messages = req_payload.get("messages")
@@ -517,11 +576,17 @@ class KoharuOpenAiBridge:
                             "prompt_chars": len(prompt_text),
                         },
                     )
-                reply = self._translate_fn(
-                    prompt_text,
-                    attachments if attachments else None,
-                    continue_chat,
-                )
+                if self.agent_controller is not None and hasattr(self.agent_controller, "set_active_messages"):
+                    self.agent_controller.set_active_messages(messages)
+                try:
+                    reply = self._translate_fn(
+                        prompt_text,
+                        attachments if attachments else None,
+                        continue_chat,
+                    )
+                finally:
+                    if self.agent_controller is not None and hasattr(self.agent_controller, "set_active_messages"):
+                        self.agent_controller.set_active_messages(None)
 
             raw_text = _normalize_reply_text(reply)
             cleaned_text = extract_json_object_text(raw_text)

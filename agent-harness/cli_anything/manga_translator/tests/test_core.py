@@ -6810,12 +6810,20 @@ def test_phase_c_koharu_builtin_pipeline_and_agent_rejection(tmp_path: Path, mon
         assert res["page_ids"] == ["pg_1"]
         assert res["stages"]["koharu_run"]["stages"] == ["detect", "recognize", "inpaint", "translate"]
 
-        # Orchestrator rejects --via agent on Koharu non-builtin
+        # Orchestrator rejects --via agent on non-MTU engines that do not support agent bridge
+        from cli_anything.manga_translator.contracts.models import EngineCapabilities
+
+        class _NoAgentBridgeEngine:
+            name = "dummy_no_agent"
+
+            def capabilities(self) -> EngineCapabilities:
+                return EngineCapabilities(name="dummy_no_agent", supports_agent_bridge=False)
+
         proj = {"pages": [{"image_path": str(img1)}], "config_overrides": {}}
         with pytest.raises(ValueError, match="agent"):
             orch_mod._run_generic_engine_pipeline(
                 proj,
-                engine_backend=eng,
+                engine_backend=_NoAgentBridgeEngine(),
                 mode="agent",
                 target_lang="CHS",
                 prompt_file=None,
@@ -7033,11 +7041,25 @@ def test_koharu_phase_c_audit_fixes(tmp_path: Path, monkeypatch: Any) -> None:
         assert builtin_res["koharu_mode"] == "builtin"
         assert builtin_res["page_ids"] == ["pg_builtin"]
 
-        # 3. --engine koharu --via agent gives clear actionable guidance
+        # 3. Non-MTU engine without supports_agent_bridge gives clear actionable guidance for --via agent
+        from cli_anything.manga_translator.contracts.models import EngineCapabilities
+
+        class _NoAgentEngine:
+            name = "dummy_no_agent"
+
+            def capabilities(self) -> EngineCapabilities:
+                return EngineCapabilities(name="dummy_no_agent", supports_agent_bridge=False)
+
+        orig_resolve = orch_mod.resolve_engine_backend
+        monkeypatch.setattr(
+            orch_mod,
+            "resolve_engine_backend",
+            lambda name, **kw: _NoAgentEngine() if name == "dummy_no_agent" else orig_resolve(name, **kw),
+        )
         with pytest.raises(ValueError) as exc_info:
             orch_mod.run_pipeline(
                 proj,
-                engine="koharu",
+                engine="dummy_no_agent",
                 via="agent",
                 koharu_mcp_url=f"http://127.0.0.1:{mcp_port}/mcp",
                 koharu_auto_launch=False,
@@ -7247,3 +7269,333 @@ def test_cdp_thinking_stall_stops_and_retries_fresh_chat(monkeypatch: pytest.Mon
     assert calls == [True, False]
     assert res["summary"] == "OK"
     assert res["retried_after_thinking_stall"] is True
+
+
+def test_koharu_via_agent_bridge_full_lifecycle(tmp_path: Path, monkeypatch: Any) -> None:
+    """Phase D: full --engine koharu --via agent lifecycle (TSV/JSON, missing-key rejection, export, config restore, abort)."""
+    import threading
+    import time
+    import tomllib
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cli_anything.manga_translator.engines.koharu.agent_daemon import (
+        agent_reply_to_koharu_json,
+        koharu_json_to_compact_tsv,
+        parse_koharu_source_json,
+    )
+    from cli_anything.manga_translator.pipeline import agent_router
+    from cli_anything.manga_translator.pipeline import orchestrator as orch_mod
+
+    # 1. Unit tests for bidirectional conversion helpers
+    sample_msgs = [
+        {"role": "system", "content": "Translate manga to zh-CN."},
+        {"role": "user", "content": json.dumps({"01": "おはよう\n世界", "02": "ありがとう"}, ensure_ascii=False)},
+    ]
+    src_obj, key_order, sys_prompt = parse_koharu_source_json(sample_msgs)
+    assert src_obj == {"01": "おはよう\n世界", "02": "ありがとう"}
+    assert key_order == ["01", "02"]
+    assert "zh-CN" in sys_prompt
+
+    tsv_text = koharu_json_to_compact_tsv(0, src_obj, key_order)
+    assert tsv_text.startswith("#P0\n")
+    assert "0\tおはよう[BR]世界" in tsv_text
+    assert "1\tありがとう" in tsv_text
+
+    # TSV parsing + [BR] restoration
+    parsed_tsv, miss_tsv = agent_reply_to_koharu_json("#P0\n0\t早安[BR]世界\n1\t谢谢\n", src_obj, key_order)
+    assert miss_tsv == []
+    assert parsed_tsv == {"01": "早安\n世界", "02": "谢谢"}
+
+    # JSON parsing with code fences
+    parsed_json, miss_json = agent_reply_to_koharu_json(
+        '```json\n{"01": "早上好", "02": "多谢"}\n```',
+        src_obj,
+        key_order,
+    )
+    assert miss_json == []
+    assert parsed_json == {"01": "早上好", "02": "多谢"}
+
+    # Missing key rejected when skip_missing=False, filled when skip_missing=True
+    rejected_obj, miss_keys = agent_reply_to_koharu_json("#P0\n0\t早安\n", src_obj, key_order, skip_missing=False)
+    assert rejected_obj is None
+    assert miss_keys == ["02"]
+
+    filled_obj, miss_keys_filled = agent_reply_to_koharu_json("#P0\n0\t早安\n", src_obj, key_order, skip_missing=True)
+    assert miss_keys_filled == ["02"]
+    assert filled_obj == {"01": "早安", "02": "ありがとう"}
+
+    # 2. Fake Koharu MCP server that actually calls POST /v1/chat/completions for 2 pages
+    ch_dir = tmp_path / "ch_koharu_agent"
+    ch_dir.mkdir(parents=True, exist_ok=True)
+    img1 = ch_dir / "001.png"
+    img2 = ch_dir / "002.png"
+    img1.write_bytes(b"png1")
+    img2.write_bytes(b"png2")
+    out_dir = tmp_path / "koharu_agent_out"
+
+    cfg_path = tmp_path / "koharu_config.toml"
+    orig_cfg_bytes = b'[pipeline.translator]\nmodel = "deepseek/deepseek-chat"\ntarget = "en"\n'
+    cfg_path.write_bytes(orig_cfg_bytes)
+    monkeypatch.setenv("KOHARU_CONFIG_PATH", str(cfg_path))
+
+    page_payloads = [
+        ("pg_1", {"01": "おはよう\n世界", "02": "ありがとう"}),
+        ("pg_2", {"01": "さようなら", "02": "またね"}),
+    ]
+    mcp_state: dict[str, Any] = {
+        "pages": [
+            {"id": "pg_1", "name": "001", "path": str(img1.resolve())},
+            {"id": "pg_2", "name": "002", "path": str(img2.resolve())},
+        ],
+        "received_translations": {},
+        "stopped": False,
+        "exported": [],
+        "run_counter": 0,
+    }
+
+    def _call_bridge_completion(base_url: str, source_dict: dict[str, str]) -> dict[str, str]:
+        req_body = json.dumps(
+            {
+                "model": "manga-translator-bridge",
+                "messages": [
+                    {"role": "system", "content": "Translate manga to zh-CN."},
+                    {"role": "user", "content": json.dumps(source_dict, ensure_ascii=False)},
+                ],
+                "stream": False,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/chat/completions",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        return json.loads(content)
+
+    class _AgentTestMcpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Mcp-Session-Id", "sess-phase-d")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _tool_ok(self, req_id: Any, data: Any) -> None:
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                        "isError": False,
+                    },
+                }
+            )
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = body.get("method")
+            req_id = body.get("id")
+            if method == "initialize":
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "koharu-fake-agent", "version": "0.127.2"},
+                        },
+                    }
+                )
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "tools/list":
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {"name": n}
+                                for n in ("get_project", "get_page", "import", "run", "wait", "stop", "export")
+                            ]
+                        },
+                    }
+                )
+                return
+            if method == "tools/call":
+                params = body.get("params") or {}
+                name = params.get("name")
+                args = params.get("arguments") or {}
+                if name == "get_project":
+                    self._tool_ok(req_id, {"pages": list(mcp_state["pages"])})
+                    return
+                if name == "get_page":
+                    pid = args.get("page")
+                    for pg in mcp_state["pages"]:
+                        if pg["id"] == pid:
+                            self._tool_ok(req_id, pg)
+                            return
+                    self._tool_ok(req_id, {"id": pid, "layers": []})
+                    return
+                if name == "run":
+                    mcp_state["run_counter"] += 1
+                    self._tool_ok(req_id, {"run": mcp_state["run_counter"]})
+                    return
+                if name == "stop":
+                    mcp_state["stopped"] = True
+                    self._tool_ok(req_id, {"ok": True})
+                    return
+                if name == "wait":
+                    parsed_cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                    base_url = parsed_cfg["providers"]["openai-compatible"]["base_url"]
+                    for pid, src_dict in page_payloads:
+                        if mcp_state["stopped"]:
+                            break
+                        try:
+                            translated = _call_bridge_completion(base_url, src_dict)
+                            mcp_state["received_translations"][pid] = translated
+                        except Exception:
+                            break
+                    self._tool_ok(
+                        req_id,
+                        {"events": [{"kind": "ended", "run": args.get("run"), "outcome": {"kind": "done"}}]},
+                    )
+                    return
+                if name == "export":
+                    dest = Path(args["destination"])
+                    dest.mkdir(parents=True, exist_ok=True)
+                    created_files: list[str] = []
+                    for pid in args.get("pages") or []:
+                        f = dest / f"{pid}.png"
+                        f.write_bytes(b"rendered")
+                        created_files.append(str(f))
+                    mcp_state["exported"] = created_files
+                    self._tool_ok(req_id, {"ok": True, "destination": str(dest), "files": created_files})
+                    return
+                self._tool_ok(req_id, {"ok": True})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AgentTestMcpHandler)
+    mcp_port = int(server.server_address[1])
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        proj = {
+            "pages": [{"image_path": str(img1)}, {"image_path": str(img2)}],
+            "config_overrides": {},
+        }
+        work_dir = ch_dir / "manga_translator_work"
+
+        # 3. Full lifecycle: start -> status -> next -> missing-key reject -> TSV page 1 -> JSON page 2 -> completed
+        start_res = orch_mod.run_pipeline(
+            proj,
+            engine="koharu",
+            via="agent",
+            output_dir=str(out_dir),
+            inpaint=True,
+            no_render=False,
+            koharu_mcp_url=f"http://127.0.0.1:{mcp_port}/mcp",
+            koharu_bridge_port=0,
+            koharu_auto_launch=False,
+            daemon_idle_timeout=60,
+        )
+        assert start_res["ok"] is True
+        assert start_res["engine"] == "koharu"
+        assert start_res["status"] == "awaiting_agent_translation"
+        assert start_res["batch_index"] == 1
+        assert start_res["total_batches"] == 2
+        assert start_res["expected_keys"] == ["01", "02"]
+        assert "[BR]" in start_res["source_tsv"]
+        assert Path(start_res["source_tsv_file"]).is_file()
+        assert Path(start_res["source_json_file"]).is_file()
+        assert (work_dir / "agent_session.json").is_file()
+
+        status_res = agent_router.get_agent_status(proj)
+        assert status_res["ok"] is True
+        assert status_res["engine"] == "koharu"
+        assert status_res["active_session"] is True
+        assert status_res["daemon_running"] is True
+
+        next_res = agent_router.get_current_agent_batch(proj)
+        assert next_res["task_id"] == start_res["task_id"]
+
+        # Reject missing key submission
+        bad_res = agent_router.submit_agent_batch(proj, "#P0\n0\t早安[BR]世界\n", skip_missing=False)
+        assert bad_res["ok"] is False
+        assert bad_res["status"] == "missing_keys"
+        assert bad_res["missing_keys"] == ["02"]
+
+        # Submit Page 1 via Compact TSV -> advances to Page 2
+        p2_res = agent_router.submit_agent_batch(proj, "#P0\n0\t早安[BR]世界\n1\t谢谢\n")
+        assert p2_res["ok"] is True
+        assert p2_res["status"] == "awaiting_agent_translation"
+        assert p2_res["batch_index"] == 2
+        assert p2_res["total_batches"] == 2
+        assert p2_res["task_id"] != start_res["task_id"]
+
+        # Submit Page 2 via fenced JSON -> completes & exports
+        done_res = agent_router.submit_agent_batch(proj, '```json\n{"01": "再见", "02": "回头见"}\n```')
+        assert done_res["ok"] is True
+        assert done_res["status"] == "completed"
+        assert len(done_res["exported_files"]) == 2
+        assert not (work_dir / "agent_session.json").exists()
+
+        assert mcp_state["received_translations"]["pg_1"] == {"01": "早安\n世界", "02": "谢谢"}
+        assert mcp_state["received_translations"]["pg_2"] == {"01": "再见", "02": "回头见"}
+
+        # Wait briefly for daemon to exit and restore config.toml byte-for-byte
+        restore_deadline = time.monotonic() + 5.0
+        while time.monotonic() < restore_deadline and cfg_path.read_bytes() != orig_cfg_bytes:
+            time.sleep(0.1)
+        assert cfg_path.read_bytes() == orig_cfg_bytes
+
+        # 4. Abort lifecycle: start session -> abort -> session cleaned + stop called + config restored
+        mcp_state["stopped"] = False
+        mcp_state["received_translations"] = {}
+        abort_start = orch_mod.run_pipeline(
+            proj,
+            engine="koharu",
+            via="agent",
+            output_dir=str(out_dir),
+            inpaint=True,
+            no_render=False,
+            koharu_mcp_url=f"http://127.0.0.1:{mcp_port}/mcp",
+            koharu_bridge_port=0,
+            koharu_auto_launch=False,
+            daemon_idle_timeout=60,
+        )
+        assert abort_start["status"] == "awaiting_agent_translation"
+        assert (work_dir / "agent_session.json").is_file()
+
+        abort_res = agent_router.abort_agent_session(proj)
+        assert abort_res["ok"] is True
+        assert abort_res["status"] == "aborted"
+        assert not (work_dir / "agent_session.json").exists()
+
+        restore_deadline = time.monotonic() + 5.0
+        while time.monotonic() < restore_deadline and cfg_path.read_bytes() != orig_cfg_bytes:
+            time.sleep(0.1)
+        assert cfg_path.read_bytes() == orig_cfg_bytes
+        assert mcp_state["stopped"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)

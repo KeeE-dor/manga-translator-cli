@@ -1,0 +1,105 @@
+"""Polymorphic Agent session router dispatching MTU vs. bridge-capable engines."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Optional
+
+from cli_anything.manga_translator.engines.registry import get_engine
+from cli_anything.manga_translator.translators.agent import translator as mtu_agent_translator
+
+
+def _project_work_dir(project: dict[str, Any]) -> Path:
+    pages = project.get("pages") or []
+    if pages and pages[0].get("image_path"):
+        return Path(pages[0]["image_path"]).expanduser().resolve().parent / "manga_translator_work"
+    proj_path = project.get("project_path")
+    if proj_path:
+        return Path(proj_path).expanduser().resolve().parent
+    return Path.cwd() / "manga_translator_work"
+
+
+def _resolve_session_engine(project: dict[str, Any]) -> str:
+    session_path = _project_work_dir(project) / "agent_session.json"
+    if not session_path.is_file():
+        return "mtu"
+    try:
+        data = json.loads(session_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            eng = str(data.get("engine") or "mtu").strip().lower()
+            return eng or "mtu"
+    except Exception:
+        pass
+    return "mtu"
+
+
+def get_current_agent_batch(project: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Return the active batch descriptor for the project's Agent session."""
+    engine_name = _resolve_session_engine(project)
+    if engine_name == "mtu":
+        return mtu_agent_translator.get_current_agent_batch(project, **kwargs)
+    engine_backend = get_engine(engine_name)
+    return engine_backend.get_agent_bridge_batch(project)
+
+
+def submit_agent_batch(
+    project: dict[str, Any],
+    raw_text: str,
+    *,
+    skip_missing: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Submit Agent-translated output for the active batch and advance."""
+    engine_name = _resolve_session_engine(project)
+    if engine_name == "mtu":
+        return mtu_agent_translator.submit_agent_batch(
+            project,
+            raw_text,
+            skip_missing=skip_missing,
+            **kwargs,
+        )
+    engine_backend = get_engine(engine_name)
+    return engine_backend.submit_agent_bridge_batch(
+        project,
+        raw_text,
+        skip_missing=skip_missing,
+    )
+
+
+def get_agent_status(project: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Return live progress and daemon status for the active Agent session."""
+    engine_name = _resolve_session_engine(project)
+    if engine_name == "mtu":
+        return mtu_agent_translator.get_agent_status(project, **kwargs)
+    engine_backend = get_engine(engine_name)
+    return engine_backend.get_agent_bridge_status(project)
+
+
+def abort_agent_session(
+    project: dict[str, Any],
+    *,
+    save_glossary_override: Optional[bool] = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Abort the active Agent session and clean up temporary state."""
+    engine_name = _resolve_session_engine(project)
+    if engine_name == "mtu":
+        return mtu_agent_translator.abort_agent_session(
+            project,
+            save_glossary_override=save_glossary_override,
+            **kwargs,
+        )
+    engine_backend = get_engine(engine_name)
+    return engine_backend.abort_agent_bridge_session(
+        project,
+        save_glossary_override=save_glossary_override,
+    )
+
+
+__all__ = [
+    "abort_agent_session",
+    "get_agent_status",
+    "get_current_agent_batch",
+    "submit_agent_batch",
+]

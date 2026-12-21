@@ -16,8 +16,9 @@ from cli_anything.manga_translator.cli.app import (
     _require_project,
     cli,
 )
-from cli_anything.manga_translator.core.agent_translator import (
+from cli_anything.manga_translator.pipeline.agent_router import (
     abort_agent_session,
+    get_agent_status,
     get_current_agent_batch,
     submit_agent_batch,
 )
@@ -415,7 +416,7 @@ def translate_agent_abort_cmd(state: _CliState, save_glossary: Optional[bool]) -
 @_handle_errors
 def translate_agent_status_cmd(state: _CliState) -> None:
     """Show Agent self-translation session progress and GPU daemon status."""
-    from cli_anything.manga_translator.core.agent_translator import get_agent_status
+    # Dispatched via pipeline.agent_router.get_agent_status
 
     proj = _require_project(state)
     res = get_agent_status(proj)
