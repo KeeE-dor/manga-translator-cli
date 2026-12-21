@@ -7144,18 +7144,106 @@ def test_koharu_phase_c_audit_fixes(tmp_path: Path, monkeypatch: Any) -> None:
     assert "pip install -e ./koharu-harness" in (chk.get("fix_hint") or "")
 
 
+def test_cdp_thinking_stall_stops_and_retries_fresh_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 60s Thinking... stall clicks Stop, raises cdp_thinking_stall, and invoke_web_cdp retries fresh chat."""
+    import asyncio
+    import sys
+    import types
+    from cli_anything.manga_translator.translators.cdp import protocol as cdp_mod
 
+    monkeypatch.setenv("MANGA_TRANSLATOR_CDP_THINKING_TIMEOUT", "60")
+    stop_clicked_flag = {"count": 0}
 
+    class _FakeStallWs:
+        def __init__(self) -> None:
+            self._queue: list[str] = []
 
+        async def __aenter__(self):
+            return self
 
+        async def __aexit__(self, *args: Any):
+            return False
 
+        async def send(self, raw: str) -> None:
+            req = json.loads(raw)
+            msg_id = req["id"]
+            method = req["method"]
+            params = req.get("params") or {}
+            value: Any = {}
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression") or "")
+                if expr == "window.location.href":
+                    value = "https://gemini.google.com/app/stall"
+                elif "offsetParent !== null) return s;" in expr:
+                    value = "div.ql-editor"
+                elif "lastText" in expr:
+                    value = {"count": 0, "lastText": "", "sel": ""}
+                elif "range.selectNodeContents" in expr:
+                    value = True
+                elif "btn.click()" in expr and "stopSels" in expr:
+                    stop_clicked_flag["count"] += 1
+                    value = True
+                elif "btn.click()" in expr:
+                    value = True
+                elif "stopSels" in expr:
+                    value = {"generating": True, "count": 1, "text": "Thinking…", "url": "https://gemini.google.com/app/stall"}
+                else:
+                    value = None
+                self._queue.append(json.dumps({"id": msg_id, "result": {"result": {"value": value}}}))
+            else:
+                self._queue.append(json.dumps({"id": msg_id, "result": {}}))
 
+        async def recv(self) -> str:
+            return self._queue.pop(0)
 
+    fake_ws_exc = types.SimpleNamespace(WebSocketException=Exception)
+    fake_ws_mod = types.SimpleNamespace(exceptions=fake_ws_exc, connect=lambda *a, **kw: _FakeStallWs())
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    monkeypatch.setitem(sys.modules, "websockets.exceptions", fake_ws_exc)
 
+    fake_now = [0.0]
 
+    async def _fast_sleep(sec: float) -> None:
+        fake_now[0] += float(sec)
 
+    with (
+        monkeypatch.context() as mp,
+    ):
+        mp.setattr(cdp_mod.time, "monotonic", lambda: fake_now[0])
+        mp.setattr(cdp_mod.asyncio, "sleep", _fast_sleep)
+        with pytest.raises(cdp_mod.WebCdpError) as exc_info:
+            asyncio.run(
+                cdp_mod._run_cdp_interaction(
+                    "ws://127.0.0.1:9333/devtools/page/1",
+                    "translate",
+                    site_key="gemini",
+                    profile=cdp_mod.load_cdp_site_profile("gemini"),
+                    timeout_sec=180,
+                    continue_chat=True,
+                    delete_old_chat_url=None,
+                    attach_files=None,
+                )
+            )
+    assert exc_info.value.exit_code == 5
+    assert exc_info.value.error == "cdp_thinking_stall"
+    assert exc_info.value.details["stop_clicked"] is True
+    assert exc_info.value.details["retry_fresh_chat"] is True
+    assert stop_clicked_flag["count"] == 1
+    assert 60.0 <= fake_now[0] < 70.0
 
+    # Verify invoke_web_cdp auto-retries once with continue_chat=False on cdp_thinking_stall
+    calls: list[bool] = []
 
+    async def _fake_run(*args: Any, continue_chat: bool = False, **kwargs: Any) -> dict[str, Any]:
+        calls.append(continue_chat)
+        if len(calls) == 1:
+            raise cdp_mod.WebCdpError("stalled", exit_code=5, error="cdp_thinking_stall")
+        return {"summary": "OK", "chat_url": "https://gemini.google.com/app/fresh", "cdp_site": "gemini"}
 
-
-
+    monkeypatch.setattr(cdp_mod, "_select_or_open_tab", lambda *a, **kw: ("gemini", {"id": "t1", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/1"}, False))
+    monkeypatch.setattr(cdp_mod, "_run_cdp_interaction", _fake_run)
+    monkeypatch.setattr(cdp_mod, "_LAST_CDP_FINISH_TS", 0.0)
+    res = cdp_mod.invoke_web_cdp("translate", cdp_port=9333, cdp_site="gemini", continue_chat=True, timeout_sec=180, cooldown_range=(0, 0))
+    assert calls == [True, False]
+    assert res["summary"] == "OK"
+    assert res["retried_after_thinking_stall"] is True

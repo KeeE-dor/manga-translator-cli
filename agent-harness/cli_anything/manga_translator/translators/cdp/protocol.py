@@ -30,11 +30,31 @@ from cli_anything.manga_translator.translators.cdp.profiles import (
 )
 
 _POLL_INTERVAL_SEC = 0.8
+_DEFAULT_THINKING_STALL_TIMEOUT_SEC = 60.0
 _SEND_PRE_DELAY_RANGE = (0.55, 1.35)
 _BATCH_COOLDOWN_RANGE = (3.0, 8.0)
 _LAST_CDP_FINISH_TS: float = 0.0
 _LOCAL_CDP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _resolve_thinking_stall_timeout(effective_timeout: float) -> float:
+    """Return max seconds to wait in Thinking/empty state before clicking Stop and retrying.
+
+    Controlled by ``MANGA_TRANSLATOR_CDP_THINKING_TIMEOUT`` (set to ``0`` to disable).
+    Defaults to 60s, disabled automatically when ``effective_timeout <= 60`` unless
+    explicitly overridden via env var.
+    """
+    raw = os.environ.get("MANGA_TRANSLATOR_CDP_THINKING_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = _DEFAULT_THINKING_STALL_TIMEOUT_SEC
+        return max(0.0, min(val, float(effective_timeout))) if val > 0 else 0.0
+    if float(effective_timeout) <= _DEFAULT_THINKING_STALL_TIMEOUT_SEC:
+        return 0.0
+    return _DEFAULT_THINKING_STALL_TIMEOUT_SEC
 
 
 def _resolve_cooldown_range(cooldown_range: Optional[tuple[float, float]] = None) -> tuple[float, float]:
@@ -642,7 +662,9 @@ async def _run_cdp_interaction(
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
                 await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
 
-            gen_deadline = time.monotonic() + effective_timeout
+            poll_start_ts = time.monotonic()
+            gen_deadline = poll_start_ts + effective_timeout
+            thinking_stall_timeout = _resolve_thinking_stall_timeout(effective_timeout)
             last_seen_text = ""
             stable_ticks = 0
             saw_new = False
@@ -722,6 +744,45 @@ async def _run_cdp_interaction(
                         stable_ticks = 0
                 else:
                     stable_ticks = 0
+
+                if (
+                    not saw_new
+                    and saw_generating
+                    and thinking_stall_timeout > 0.0
+                    and (time.monotonic() - poll_start_ts) >= thinking_stall_timeout
+                ):
+                    stalled_sec = time.monotonic() - poll_start_ts
+                    stop_click_js = f"""
+                    (() => {{
+                        const stopSels = {json.dumps(stop_sels)};
+                        for (const s of stopSels) {{
+                            const btn = document.querySelector(s);
+                            if (btn && btn.offsetParent !== null) {{
+                                btn.click();
+                                return true;
+                            }}
+                        }}
+                        return false;
+                    }})()
+                    """
+                    stop_clicked = False
+                    try:
+                        stop_clicked = bool(await cdp.eval_js(stop_click_js))
+                    except Exception:
+                        stop_clicked = False
+                    raise WebCdpError(
+                        f"CDP thinking stalled for {stalled_sec:.1f}s on '{site_key}' "
+                        "(no non-placeholder response); clicked Stop to retry in a fresh chat.",
+                        exit_code=5,
+                        error="cdp_thinking_stall",
+                        details={
+                            "site": site_key,
+                            "url": current_url,
+                            "stalled_sec": round(stalled_sec, 1),
+                            "stop_clicked": stop_clicked,
+                            "retry_fresh_chat": True,
+                        },
+                    )
 
                 await asyncio.sleep(_POLL_INTERVAL_SEC)
 
@@ -840,6 +901,23 @@ def invoke_web_cdp(
                     attach_files=attach_files,
                 )
             )
+        except WebCdpError as stall_exc:
+            if stall_exc.error != "cdp_thinking_stall":
+                raise
+            # Auto-recover once in a fresh chat so all callers (MTU, Koharu bridge, direct CLI) benefit.
+            res = loop.run_until_complete(
+                _run_cdp_interaction(
+                    ws_url,
+                    task_text,
+                    site_key=site_key,
+                    profile=profile,
+                    timeout_sec=int(timeout_sec),
+                    continue_chat=False,
+                    delete_old_chat_url=delete_old_chat_url,
+                    attach_files=attach_files,
+                )
+            )
+            res["retried_after_thinking_stall"] = True
         finally:
             loop.close()
     except WebCdpError:
