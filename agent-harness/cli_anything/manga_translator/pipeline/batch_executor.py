@@ -182,11 +182,13 @@ def _make_cdp_invoke_adapter(
 ):
     """Build a shared invoke adapter that translates WebCdpError into GemlatchError."""
     from cli_anything.manga_translator.translators.cdp.protocol import (
+        CdpRoute,
         WebCdpError,
         invoke_web_cdp,
     )
 
     _cdp_caller = caller or invoke_web_cdp
+    route_options = {} if caller else {"route": CdpRoute()}
 
     def _invoke_cdp_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -199,6 +201,7 @@ def _make_cdp_invoke_adapter(
                 timeout_sec=int(kwargs.get("timeout_sec") or default_timeout_sec or 240),
                 continue_chat=bool(kwargs.get("continue_chat", False)),
                 delete_old_chat_url=kwargs.get("delete_old_chat_url"),
+                **route_options,
             )
         except WebCdpError as exc:
             raise GemlatchError(

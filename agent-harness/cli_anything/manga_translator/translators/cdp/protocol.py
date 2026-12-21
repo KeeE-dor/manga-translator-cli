@@ -381,6 +381,23 @@ def _close_cdp_tab(endpoint: str, tab_id: str, timeout_sec: float = 5.0) -> bool
         return False
 
 
+class CdpRoute:
+    """Pin the first selected site for this job, even if its first send fails."""
+
+    def __init__(self) -> None:
+        self.site: Optional[str] = None
+
+    def select(self, endpoint: str, requested: str) -> tuple[str, dict[str, Any], bool]:
+        result = _select_or_open_tab(endpoint, cdp_site=self.site or requested)
+        self.site = result[0]
+        return result
+
+
+def _login_tab(site: str, tab: dict[str, Any]) -> bool:
+    url = str(tab.get("url") or "").lower()
+    return any(marker.lower() in url for marker in SITE_PROFILES[site].get("login_markers", ()))
+
+
 def _select_or_open_tab(
     endpoint: str,
     cdp_site: str = "auto",
@@ -395,26 +412,26 @@ def _select_or_open_tab(
         )
 
     tabs = list_cdp_tabs(cdp_url=endpoint, timeout_sec=timeout_sec)
-    if req_site == "auto":
-        candidates: list[tuple[int, str, dict[str, Any]]] = []
-        for tab in tabs:
-            detected = detect_site_from_url(str(tab.get("url") or ""))
-            if detected and tab.get("webSocketDebuggerUrl"):
-                prio = (
-                    _AUTO_SITE_PRIORITY.index(detected)
-                    if detected in _AUTO_SITE_PRIORITY
-                    else len(_AUTO_SITE_PRIORITY)
-                )
-                candidates.append((prio, detected, tab))
-        if candidates:
-            candidates.sort(key=lambda item: item[0])
-            _, best_site, best_tab = candidates[0]
-            return best_site, best_tab, False
-    else:
-        for tab in tabs:
-            detected = detect_site_from_url(str(tab.get("url") or ""))
-            if detected == req_site and tab.get("webSocketDebuggerUrl"):
-                return detected, tab, False
+    ready = []
+    login_sites = []
+    for tab in tabs:
+        site = detect_site_from_url(str(tab.get("url") or ""))
+        if not site or not tab.get("webSocketDebuggerUrl") or req_site not in ("auto", site):
+            continue
+        if _login_tab(site, tab):
+            login_sites.append(site)
+        else:
+            ready.append(tab)
+    if not ready and login_sites:
+        site = login_sites[0]
+        raise WebCdpError(
+            f"Login required for '{site}'. Sign in inside the debug browser.",
+            exit_code=12, error="cdp_login_required", details={"site": site},
+        )
+    if ready:
+        priorities = {key: rank for rank, key in enumerate(_AUTO_SITE_PRIORITY)}
+        selected = min(ready, key=lambda tab: priorities.get(detect_site_from_url(tab["url"]), len(priorities)))
+        return detect_site_from_url(selected["url"]), selected, False
 
     target_site = "gemini" if req_site == "auto" else req_site
     default_url = SITE_PROFILES[target_site]["default_url"]
@@ -1088,7 +1105,7 @@ def invoke_web_cdp(
 ) -> dict[str, Any]:
     """Submit ``task_text`` directly to a logged-in web AI tab via raw CDP (``websockets``)."""
     global _LAST_CDP_FINISH_TS
-    _ = kwargs
+    route = kwargs.get("route") or CdpRoute()
     endpoint = resolve_cdp_endpoint(cdp_port=cdp_port, cdp_url=cdp_url)
     if _LAST_CDP_FINISH_TS > 0.0:
         cd_lo, cd_hi = _resolve_cooldown_range(cooldown_range)
@@ -1102,7 +1119,7 @@ def invoke_web_cdp(
     tab_id = ""
     created_new = False
     try:
-        site_key, tab, created_new = _select_or_open_tab(endpoint, cdp_site=cdp_site)
+        site_key, tab, created_new = route.select(endpoint, cdp_site)
         tab_id = str(tab.get("id") or "")
         profile = load_cdp_site_profile(site_key, repo_root=repo_root)
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")

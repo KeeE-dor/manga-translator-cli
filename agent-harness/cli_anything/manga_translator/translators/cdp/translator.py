@@ -30,6 +30,7 @@ class CdpTranslator:
         self.cdp_port = int(cdp_port)
         self.cdp_url = cdp_url
         self.cdp_site = cdp_site
+        self._route = _protocol.CdpRoute()
         self.repo_root = repo_root
         self.cooldown_range = cooldown_range
         self._capabilities = TranslatorCapabilities(
@@ -83,6 +84,7 @@ class CdpTranslator:
             cdp_port=self.cdp_port,
             cdp_url=self.cdp_url,
             cdp_site=self.cdp_site,
+            route=self._route,
             attach_files=attachments,
             timeout_sec=timeout_sec,
             continue_chat=continue_chat,

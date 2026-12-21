@@ -413,9 +413,11 @@ class KoharuOpenAiBridge:
                                 "error": str(exc),
                             },
                         )
+                    # Signing in requires human intervention. A gateway retry cannot fix it.
+                    login_required = getattr(exc, "error", None) == "cdp_login_required"
                     self._send_json(
-                        502,
-                        {"error": {"message": str(exc), "type": "bridge_error"}},
+                        400 if login_required else 502,
+                        {"error": {"message": str(exc), "type": "cdp_login_required" if login_required else "bridge_error"}},
                     )
                     return
 

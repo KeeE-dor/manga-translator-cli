@@ -194,3 +194,24 @@ def test_cdp_background_target(monkeypatch):
     assert sent[0]["method"] == "Target.createTarget"
     assert sent[0]["params"]["background"] is True
     assert "Page.bringToFront" not in inspect.getsource(protocol._run_cdp_interaction)
+
+
+def test_cdp_auto_route_is_per_job_and_ignores_login_pages(monkeypatch):
+    import pytest
+    from cli_anything.manga_translator.translators.cdp import protocol
+
+    def tab(url):
+        return {"url": url, "webSocketDebuggerUrl": "ws://localhost/test"}
+
+    tabs = [tab("https://chatgpt.com/auth/login"), tab("https://gemini.google.com/app")]
+    monkeypatch.setattr(protocol, "list_cdp_tabs", lambda **kwargs: tabs)
+    route = protocol.CdpRoute()
+    endpoint = "http://localhost:9333"
+    assert route.select(endpoint, "auto")[0] == "gemini"
+    tabs.pop()
+    with pytest.raises(protocol.WebCdpError, match="Login required"):
+        protocol.CdpRoute().select(endpoint, "auto")
+    tabs[0] = tab("https://chatgpt.com/")
+    monkeypatch.setattr(protocol, "_open_background_tab", lambda endpoint, url, timeout: tab(url))
+    assert route.select(endpoint, "auto")[0] == "gemini"
+    assert protocol.CdpRoute().select(endpoint, "auto")[0] == "chatgpt"
