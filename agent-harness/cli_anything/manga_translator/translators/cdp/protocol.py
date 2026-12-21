@@ -31,11 +31,168 @@ from cli_anything.manga_translator.translators.cdp.profiles import (
 
 _POLL_INTERVAL_SEC = 0.8
 _DEFAULT_THINKING_STALL_TIMEOUT_SEC = 60.0
+_DEFAULT_GEMINI_MODEL = "helium"
+_DEFAULT_GEMINI_THINKING_LEVEL = "low"
 _SEND_PRE_DELAY_RANGE = (0.55, 1.35)
 _BATCH_COOLDOWN_RANGE = (3.0, 8.0)
 _LAST_CDP_FINISH_TS: float = 0.0
 _LOCAL_CDP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _resolve_gemini_model_target() -> tuple[str, str]:
+    """Resolve desired Gemini Web model & thinking level from env overrides.
+
+    Defaults to ``("helium", "low")``. Set ``MANGA_TRANSLATOR_CDP_MODEL=none`` (or ``off``)
+    or ``MANGA_TRANSLATOR_CDP_THINKING_LEVEL=none`` to disable automatic switching.
+    """
+    raw_model = os.environ.get("MANGA_TRANSLATOR_CDP_MODEL")
+    model = _DEFAULT_GEMINI_MODEL if raw_model is None else raw_model.strip().lower()
+    if model in {"none", "off", "keep", "auto_keep"}:
+        model = ""
+    raw_level = os.environ.get("MANGA_TRANSLATOR_CDP_THINKING_LEVEL")
+    level = _DEFAULT_GEMINI_THINKING_LEVEL if raw_level is None else raw_level.strip().lower()
+    if level in {"none", "off", "keep"}:
+        level = ""
+    return model, level
+
+
+async def _ensure_gemini_model_and_thinking(
+    cdp: "_CdpSession",
+    *,
+    target_model: str,
+    target_thinking: str,
+    check_thinking: bool = True,
+) -> dict[str, Any]:
+    """Best-effort switch of Gemini Web model and thinking level via verified DOM selectors."""
+    result: dict[str, Any] = {
+        "model_switched": False,
+        "thinking_switched": False,
+        "target_model": target_model,
+        "target_thinking": target_thinking,
+    }
+    if not target_model and not (check_thinking and target_thinking):
+        return result
+
+    btn_sel = 'button[data-test-id="bard-mode-menu-button"]'
+    try:
+        info = await cdp.eval_js(
+            f"""(() => {{
+                const btn = document.querySelector({json.dumps(btn_sel)});
+                if (!btn || btn.offsetParent === null) return null;
+                return {{
+                    text: (btn.innerText || '').trim(),
+                    aria: (btn.getAttribute('aria-label') || '').trim(),
+                }};
+            }})()"""
+        )
+        if not isinstance(info, dict):
+            return result
+
+        cur_label = f"{info.get('aria', '')} {info.get('text', '')}".lower()
+        need_model = bool(target_model and target_model not in cur_label)
+        need_thinking = bool(check_thinking and target_thinking)
+        if not need_model and not need_thinking:
+            return result
+
+        async def _open_menu() -> bool:
+            return bool(
+                await cdp.eval_js(
+                    f"""(() => {{
+                        const btn = document.querySelector({json.dumps(btn_sel)});
+                        if (!btn || btn.offsetParent === null) return false;
+                        btn.click();
+                        return true;
+                    }})()"""
+                )
+            )
+
+        async def _close_menu(times: int = 1) -> None:
+            for _ in range(times):
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+                )
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+                )
+                await asyncio.sleep(0.1)
+
+        if not await _open_menu():
+            return result
+        await asyncio.sleep(0.45)
+
+        if need_model:
+            model_res = await cdp.eval_js(
+                f"""(() => {{
+                    const want = {json.dumps(target_model)};
+                    const items = Array.from(document.querySelectorAll('[role="menuitemradio"]'));
+                    const hit = items.find(e => e.offsetParent !== null && (e.innerText || '').toLowerCase().includes(want));
+                    if (!hit) return 'missing';
+                    if (hit.getAttribute('aria-checked') === 'true') return 'already';
+                    hit.click();
+                    return 'clicked';
+                }})()"""
+            )
+            if model_res == "clicked":
+                result["model_switched"] = True
+                await asyncio.sleep(0.45)
+                if need_thinking:
+                    # Re-open menu if selecting model closed it
+                    menu_open = await cdp.eval_js(
+                        """(() => Array.from(document.querySelectorAll('[role="menuitem"]')).some(e => e.offsetParent !== null && /thinking level|思考级别|思考程度|思考等级/i.test(e.innerText || '')))()"""
+                    )
+                    if not menu_open:
+                        await _open_menu()
+                        await asyncio.sleep(0.45)
+
+        if need_thinking:
+            level_words = [target_thinking]
+            if target_thinking == "low":
+                level_words.append("低")
+            elif target_thinking == "medium":
+                level_words.append("中")
+            elif target_thinking == "high":
+                level_words.append("高")
+
+            tl_state = await cdp.eval_js(
+                f"""(() => {{
+                    const words = {json.dumps(level_words)};
+                    const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+                    const tl = items.find(e => e.offsetParent !== null && /thinking level|思考级别|思考程度|思考等级/i.test(e.innerText || ''));
+                    if (!tl) return 'missing';
+                    const txt = (tl.innerText || '').toLowerCase();
+                    if (words.some(w => txt.includes(w))) return 'already';
+                    tl.click();
+                    return 'opened';
+                }})()"""
+            )
+            if tl_state == "opened":
+                await asyncio.sleep(0.4)
+                sub_res = await cdp.eval_js(
+                    f"""(() => {{
+                        const words = {json.dumps(level_words)};
+                        const items = Array.from(document.querySelectorAll('[role="menuitemradio"]'));
+                        const hit = items.find(e => {{
+                            if (e.offsetParent === null) return false;
+                            const t = (e.innerText || '').toLowerCase();
+                            return /fast|efficient|balanced|thorough|低|中|高|\\blow\\b|\\bmedium\\b|\\bhigh\\b/i.test(t) && words.some(w => t.includes(w));
+                        }});
+                        if (!hit) return 'missing';
+                        if (hit.getAttribute('aria-checked') === 'true') return 'already';
+                        hit.click();
+                        return 'clicked';
+                    }})()"""
+                )
+                if sub_res == "clicked":
+                    result["thinking_switched"] = True
+                    await asyncio.sleep(0.25)
+
+        await _close_menu(times=2)
+        return result
+    except Exception:
+        return result
 
 
 def _resolve_thinking_stall_timeout(effective_timeout: float) -> float:
@@ -506,6 +663,17 @@ async def _run_cdp_interaction(
                         else:
                             attachment_verified = False
 
+            model_switch_info: dict[str, Any] = {}
+            if site_key == "gemini":
+                target_model, target_thinking = _resolve_gemini_model_target()
+                if target_model or target_thinking:
+                    model_switch_info = await _ensure_gemini_model_and_thinking(
+                        cdp,
+                        target_model=target_model,
+                        target_thinking=target_thinking,
+                        check_thinking=not continue_chat,
+                    )
+
             snap_js = f"""
             (() => {{
                 const sels = {json.dumps(resp_sels)};
@@ -821,6 +989,8 @@ async def _run_cdp_interaction(
                 "cdp_site": site_key,
                 "attachment_verified": attachment_verified,
             }
+            if model_switch_info.get("model_switched") or model_switch_info.get("thinking_switched"):
+                result["model_switch"] = model_switch_info
             if prompt_truncated:
                 result["prompt_truncated"] = True
                 if prompt_expected_len is not None:
