@@ -5320,9 +5320,10 @@ def test_phase3a_engines_mtu_and_registry(tmp_path: Path) -> None:
                     f"Forbidden CLI import {mod_name!r} in {rel}"
                 )
                 assert not (
-                    mod_name.endswith(".export")
-                    or ".core.export" in mod_name
+                    mod_name == "cli_anything.manga_translator.core.export"
+                    or mod_name.startswith("cli_anything.manga_translator.core.export.")
                     or mod_name == "core.export"
+                    or mod_name.startswith("core.export.")
                 ), f"Forbidden core.export import {mod_name!r} in {rel}"
                 for seg in segments:
                     if seg != "manga_translator":
@@ -5736,6 +5737,513 @@ def test_phase4_architecture_boundaries_ast(tmp_path: Path, monkeypatch: pytest.
     engine_field = next(p for p in schema["params"] if p["name"] == "agent_cli.engine")
     assert engine_field["choices"] == engine_registry.list_engines()
     assert "mtu" in engine_field["choices"]
+
+
+def test_koharu_openai_bridge_sync_and_stream(tmp_path: Path) -> None:
+    """Verify KoharuOpenAiBridge /health, /v1/models, sync JSON cleaning, multimodal base64, SSE stream, and continue_chat reset."""
+    import base64
+    import urllib.request
+
+    from cli_anything.manga_translator.contracts.models import TranslateReply
+    from cli_anything.manga_translator.engines.koharu.openai_bridge import (
+        DEFAULT_BRIDGE_MODEL_ID,
+        KoharuOpenAiBridge,
+        extract_json_object_text,
+    )
+
+    # Unit check for extract_json_object_text
+    assert extract_json_object_text('Here is your result:\n```json\n{"0": "你好"}\n```\nThanks!') == '{"0": "你好"}'
+    assert extract_json_object_text("plain non-json text") == "plain non-json text"
+
+    calls: list[dict[str, Any]] = []
+    captured_image_bytes: list[bytes] = []
+
+    def _fake_translate(prompt: str, attachments: Optional[list[str]], continue_chat: bool) -> TranslateReply:
+        if attachments:
+            for att_path in attachments:
+                p = Path(att_path)
+                assert p.is_file(), f"Attachment not found on disk: {att_path}"
+                captured_image_bytes.append(p.read_bytes())
+        calls.append(
+            {
+                "prompt": prompt,
+                "attachments": list(attachments) if attachments else [],
+                "continue_chat": continue_chat,
+            }
+        )
+        idx = len(calls)
+        return TranslateReply(
+            text=f'Sure! Here is JSON:\n```json\n{{"turn": {idx}, "translation": "译文{idx}"}}\n```',
+            provider="fake",
+        )
+
+    log_path = tmp_path / "koharu_bridge.jsonl"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    sample_png = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    sample_b64 = base64.b64encode(sample_png).decode("ascii")
+
+    with KoharuOpenAiBridge(
+        translate_fn=_fake_translate,
+        port=0,
+        supports_continue_chat=True,
+        multimodal=True,
+        log_path=log_path,
+    ) as bridge:
+        assert bridge.port > 0
+        assert bridge.base_url == f"http://127.0.0.1:{bridge.port}/v1"
+
+        # 1. GET /health
+        with opener.open(f"http://127.0.0.1:{bridge.port}/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert health["bridge"] == "koharu-openai-bridge"
+            assert health["port"] == bridge.port
+
+        # 2. GET /v1/models
+        with opener.open(f"{bridge.base_url}/models", timeout=5) as resp:
+            assert resp.status == 200
+            models = json.loads(resp.read().decode("utf-8"))
+            assert models["object"] == "list"
+            assert models["data"][0]["id"] == DEFAULT_BRIDGE_MODEL_ID
+            assert models["data"][0]["context_length"] == 128000
+
+        # 3. POST /v1/chat/completions (stream=False, multimodal base64 + fenced JSON reply)
+        req1_body = {
+            "model": DEFAULT_BRIDGE_MODEL_ID,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": "Translate manga to Chinese JSON."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Page 1: おはよう"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{sample_b64}"},
+                        },
+                    ],
+                },
+            ],
+        }
+        req1 = urllib.request.Request(
+            f"{bridge.base_url}/chat/completions",
+            data=json.dumps(req1_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req1, timeout=5) as resp:
+            assert resp.status == 200
+            data1 = json.loads(resp.read().decode("utf-8"))
+            assert data1["object"] == "chat.completion"
+            content1 = data1["choices"][0]["message"]["content"]
+            assert json.loads(content1) == {"turn": 1, "translation": "译文1"}
+
+        assert calls[0]["continue_chat"] is False
+        assert "[SYSTEM]" in calls[0]["prompt"]
+        assert "[USER]" in calls[0]["prompt"]
+        assert len(captured_image_bytes) == 1
+        assert captured_image_bytes[0] == sample_png
+
+        # 4. POST /v1/chat/completions (stream=True, history grew -> continue_chat=True & only_latest_user)
+        req2_body = {
+            "model": DEFAULT_BRIDGE_MODEL_ID,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": "Translate manga to Chinese JSON."},
+                {"role": "user", "content": "Page 1: おはよう"},
+                {"role": "assistant", "content": '{"turn": 1, "translation": "译文1"}'},
+                {"role": "user", "content": "Page 2: ありがとう"},
+            ],
+        }
+        req2 = urllib.request.Request(
+            f"{bridge.base_url}/chat/completions",
+            data=json.dumps(req2_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req2, timeout=5) as resp:
+            assert resp.status == 200
+            assert "text/event-stream" in (resp.headers.get("Content-Type") or "").lower()
+            sse_raw = resp.read().decode("utf-8")
+
+        assert "data: [DONE]" in sse_raw
+        delta_parts: list[str] = []
+        for line in sse_raw.splitlines():
+            if line.startswith("data:") and line.strip() != "data: [DONE]":
+                chunk = json.loads(line[5:].strip())
+                delta = chunk["choices"][0].get("delta") or {}
+                if delta.get("content"):
+                    delta_parts.append(delta["content"])
+        assert json.loads("".join(delta_parts)) == {"turn": 2, "translation": "译文2"}
+        assert calls[1]["continue_chat"] is True
+        assert calls[1]["prompt"] == "Page 2: ありがとう"
+
+        # 5. History rewind / remedies() reset (message count shrinks -> continue_chat=False)
+        req3_body = {
+            "model": DEFAULT_BRIDGE_MODEL_ID,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": "Translate manga to Chinese JSON."},
+                {"role": "user", "content": "Retry Page 2: ありがとう"},
+            ],
+        }
+        req3 = urllib.request.Request(
+            f"{bridge.base_url}/chat/completions",
+            data=json.dumps(req3_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req3, timeout=5) as resp:
+            assert resp.status == 200
+            data3 = json.loads(resp.read().decode("utf-8"))
+            assert json.loads(data3["choices"][0]["message"]["content"]) == {
+                "turn": 3,
+                "translation": "译文3",
+            }
+        assert calls[2]["continue_chat"] is False
+        assert "[SYSTEM]" in calls[2]["prompt"]
+        assert "Retry Page 2" in calls[2]["prompt"]
+
+        assert bridge.stats["requests"] == 3
+        assert bridge.stats["errors"] == 0
+
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "koharu_bridge_request" in log_text
+    assert "koharu_bridge_response" in log_text
+
+
+def test_koharu_engine_bridge_and_external_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end verification of --engine koharu in both bridge (real HTTP callback) and external modes."""
+    import socket
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from click.testing import CliRunner
+
+    repo_root = Path(__file__).resolve().parents[4]
+    koharu_harness_dir = repo_root / "koharu-harness"
+    if koharu_harness_dir.is_dir() and str(koharu_harness_dir) not in sys.path:
+        sys.path.insert(0, str(koharu_harness_dir))
+
+    from cli_anything.manga_translator.contracts.models import TranslateReply, TranslatorCapabilities
+    from cli_anything.manga_translator.diagnostics import doctor as diag_doctor
+    from cli_anything.manga_translator.engines.registry import (
+        get_engine_capabilities,
+        list_engines,
+    )
+    from cli_anything.manga_translator.manga_translator_cli import cli
+    from cli_anything.manga_translator.pipeline import orchestrator as orch_mod
+    from cli_anything.manga_translator.ui import config_ui as ui_config
+
+    assert "koharu" in list_engines()
+    assert get_engine_capabilities("koharu").supports_openai_bridge is True
+
+    # Doctor returns warn (not crash/error) when Koharu MCP is unreachable
+    warn_check = diag_doctor._check_engine(
+        tmp_path,
+        {"engine": "koharu", "koharu_mcp_url": "http://127.0.0.1:1/mcp"},
+    )
+    assert warn_check["status"] == "warn"
+    assert warn_check["details"]["engine"] == "koharu"
+
+    # Config UI schema exposes koharu_mode choices and koharu engine
+    schema = ui_config.build_config_ui_schema()
+    koharu_mode_field = next(p for p in schema["params"] if p["name"] == "agent_cli.koharu_mode")
+    assert koharu_mode_field["choices"] == ["bridge", "external"]
+    engine_field = next(p for p in schema["params"] if p["name"] == "agent_cli.engine")
+    assert "koharu" in engine_field["choices"]
+
+    # Pick an ephemeral port for the bridge so fake Koharu MCP server knows where to POST
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        bridge_port = int(sock.getsockname()[1])
+
+    # In-process fake Koharu MCP server that performs real HTTP POST to the bridge on 'translate' stage
+    class _FakeKoharuMcp:
+        def __init__(self, target_bridge_port: int) -> None:
+            self.target_bridge_port = target_bridge_port
+            self.pages: list[dict[str, Any]] = []
+            self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+            self.bridge_responses: list[dict[str, Any]] = []
+            self.edit_ops: list[dict[str, Any]] = []
+            self.exports: list[dict[str, Any]] = []
+            self._next_run = 100
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            outer = self
+
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def _send_rpc(self, payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Mcp-Session-Id", "sess-test-koharu")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _tool_ok(self, req_id: Any, data: Any) -> None:
+                    self._send_rpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": json.dumps(data, ensure_ascii=False),
+                                    }
+                                ]
+                            },
+                        }
+                    )
+
+                def do_POST(self) -> None:  # noqa: N802
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(length).decode("utf-8"))
+                    method = req.get("method")
+                    req_id = req.get("id")
+
+                    if method == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    if method == "initialize":
+                        self._send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "serverInfo": {"name": "koharu", "version": "0.127.2"},
+                                    "capabilities": {"tools": {}},
+                                },
+                            }
+                        )
+                        return
+                    if method == "tools/list":
+                        names = ["get_project", "import", "run", "wait", "get_page", "edit", "export"]
+                        self._send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"tools": [{"name": n} for n in names]},
+                            }
+                        )
+                        return
+                    if method == "tools/call":
+                        params = req.get("params") or {}
+                        name = str(params.get("name") or "")
+                        args = params.get("arguments") or {}
+                        outer.tool_calls.append((name, args))
+
+                        if name == "get_project":
+                            self._tool_ok(req_id, {"pages": list(outer.pages)})
+                            return
+                        if name == "import":
+                            imported_ids: list[str] = []
+                            for p in args.get("paths") or []:
+                                pid = f"page_{len(outer.pages) + 1}"
+                                outer.pages.append({"id": pid, "path": p})
+                                imported_ids.append(pid)
+                            self._tool_ok(req_id, {"imported": imported_ids})
+                            return
+                        if name == "run":
+                            outer._next_run += 1
+                            run_id = outer._next_run
+                            stages = list(args.get("stages") or [])
+                            if "translate" in stages:
+                                bridge_url = (
+                                    f"http://127.0.0.1:{outer.target_bridge_port}/v1/chat/completions"
+                                )
+                                cb_req = urllib.request.Request(
+                                    bridge_url,
+                                    data=json.dumps(
+                                        {
+                                            "model": "manga-translator-bridge",
+                                            "stream": False,
+                                            "messages": [
+                                                {"role": "system", "content": "Koharu system prompt"},
+                                                {"role": "user", "content": '{"0": "こんにちは"}'},
+                                            ],
+                                        }
+                                    ).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"},
+                                    method="POST",
+                                )
+                                with outer._opener.open(cb_req, timeout=10) as cb_resp:
+                                    cb_data = json.loads(cb_resp.read().decode("utf-8"))
+                                    outer.bridge_responses.append(cb_data)
+                            self._tool_ok(req_id, {"run": run_id})
+                            return
+                        if name == "wait":
+                            self._tool_ok(
+                                req_id,
+                                {
+                                    "events": [
+                                        {
+                                            "kind": "ended",
+                                            "run": args.get("run"),
+                                            "outcome": {"kind": "done"},
+                                        }
+                                    ]
+                                },
+                            )
+                            return
+                        if name == "get_page":
+                            pid = args.get("page")
+                            self._tool_ok(
+                                req_id,
+                                {
+                                    "id": pid,
+                                    "layers": [
+                                        {
+                                            "id": f"layer_{pid}_0",
+                                            "kind": "block",
+                                            "text": "こんにちは",
+                                            "translation": "",
+                                            "bounds": [10, 20, 110, 60],
+                                        }
+                                    ],
+                                },
+                            )
+                            return
+                        if name == "edit":
+                            outer.edit_ops.extend(args.get("ops") or [])
+                            self._tool_ok(req_id, {"ok": True, "applied": len(args.get("ops") or [])})
+                            return
+                        if name == "export":
+                            outer.exports.append(dict(args))
+                            self._tool_ok(req_id, {"ok": True, "destination": args.get("destination")})
+                            return
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            self.port = int(self._server.server_address[1])
+            self.url = f"http://127.0.0.1:{self.port}/mcp"
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+        def __enter__(self) -> "_FakeKoharuMcp":
+            self._thread.start()
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            self._server.shutdown()
+            self._server.server_close()
+            self._thread.join(timeout=5.0)
+            return False
+
+    img_dir = tmp_path / "ch01"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    img1 = img_dir / "001.png"
+    img1.write_bytes(b"\x89PNG\r\n\x1a\n")
+    project = {
+        "name": "ch01",
+        "pages": [{"index": 0, "image_path": str(img1)}],
+        "config_overrides": {},
+    }
+
+    class _FakeCdpTranslator:
+        name = "cdp"
+
+        def capabilities(self) -> TranslatorCapabilities:
+            return TranslatorCapabilities(name="cdp", supports_continue_chat=True)
+
+        def translate_batch(
+            self,
+            prompt: str,
+            *,
+            attachments: Optional[list[str]] = None,
+            continue_chat: bool = False,
+            timeout_sec: int = 240,
+            **kwargs: Any,
+        ) -> TranslateReply:
+            return TranslateReply(
+                text='```json\n{"0": "你好"}\n```',
+                provider="fake-cdp",
+            )
+
+    orig_get_translator = orch_mod.get_translator
+
+    def _patched_get_translator(name: str, **kwargs: Any) -> Any:
+        if name == "cdp":
+            return _FakeCdpTranslator()
+        return orig_get_translator(name, **kwargs)
+
+    monkeypatch.setattr(orch_mod, "get_translator", _patched_get_translator)
+
+    # 1. Bridge mode end-to-end (real HTTP POST from fake Koharu MCP -> KoharuOpenAiBridge -> FakeCdpTranslator)
+    bridge_out = tmp_path / "out_bridge"
+    with _FakeKoharuMcp(bridge_port) as fake_mcp:
+        res_bridge = orch_mod.run_pipeline(
+            project,
+            engine="koharu",
+            via="cdp",
+            koharu_mode="bridge",
+            koharu_mcp_url=fake_mcp.url,
+            koharu_bridge_port=bridge_port,
+            inpaint=True,
+            output_dir=str(bridge_out),
+        )
+        assert res_bridge["ok"] is True
+        assert res_bridge["engine"] == "koharu"
+        assert res_bridge["koharu_mode"] == "bridge"
+        assert res_bridge["bridge_url"] == f"http://127.0.0.1:{bridge_port}/v1"
+        assert res_bridge["bridge_stats"]["requests"] == 1
+        assert res_bridge["bridge_stats"]["errors"] == 0
+        assert len(fake_mcp.bridge_responses) == 1
+        cb_content = fake_mcp.bridge_responses[0]["choices"][0]["message"]["content"]
+        assert json.loads(cb_content) == {"0": "你好"}
+
+        called_names = [name for name, _ in fake_mcp.tool_calls]
+        assert "import" in called_names
+        assert "run" in called_names
+        assert "export" in called_names
+        run_args = next(args for name, args in fake_mcp.tool_calls if name == "run")
+        assert run_args["stages"] == ["detect", "recognize", "inpaint", "translate"]
+
+    # 2. External mode end-to-end (--via cmd -> extract -> cmd translate -> edit -> inpaint -> export)
+    ext_out = tmp_path / "out_external"
+    cmd_script = (
+        f'"{sys.executable}" -c '
+        '"import sys; _ = sys.stdin.read(); print(\'#P0\\n0\\t你好世界\')"'
+    )
+    with _FakeKoharuMcp(bridge_port) as fake_mcp_ext:
+        res_ext = orch_mod.run_pipeline(
+            project,
+            engine="koharu",
+            via="cmd",
+            translate_cmd=cmd_script,
+            koharu_mode="external",
+            koharu_mcp_url=fake_mcp_ext.url,
+            inpaint=True,
+            output_dir=str(ext_out),
+        )
+        assert res_ext["ok"] is True
+        assert res_ext["engine"] == "koharu"
+        assert res_ext["stages"]["extract"]["ok"] is True
+        assert res_ext["stages"]["apply"]["applied_regions"] == 1
+        assert res_ext["stages"]["inpaint"]["ok"] is True
+        assert res_ext["stages"]["render"]["ok"] is True
+        assert fake_mcp_ext.edit_ops == [
+            {"op": "set_text", "layer": "layer_page_1_0", "text": "你好世界"}
+        ]
+        assert len(fake_mcp_ext.exports) == 1
+
+    # 3. CLI pipeline run --help exposes Koharu flags
+    runner = CliRunner()
+    help_res = runner.invoke(cli, ["pipeline", "run", "--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert "--koharu-mcp-url" in help_res.output
+    assert "--koharu-mode" in help_res.output
+    assert "--koharu-bridge-port" in help_res.output
 
 
 

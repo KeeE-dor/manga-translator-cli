@@ -83,6 +83,9 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "agent_cli.api_base": ("API Base URL", "CLI api 模式专用，兼容 OpenAI 的接口地址"),
     "agent_cli.log_detail": ("运行日志详细度", "控制 result/ 运行日志记录粒度：standard（摘要）、detailed（长文本截断）、full（全量原文/译文/提示词）"),
     "agent_cli.log_readable": ("同步可读日志(.log)", "在输出 .jsonl 的同时同步生成便于直接阅读的同名 .log 文本日志"),
+    "agent_cli.koharu_mcp_url": ("Koharu MCP 地址", "Koharu 0.127.x 本地 Streamable HTTP MCP 端点，默认 http://127.0.0.1:7878/mcp"),
+    "agent_cli.koharu_mode": ("Koharu 集成模式", "bridge（本地 OpenAI 兼容桥接，复用 Koharu 原生排版）或 external（逐阶段外部编排）"),
+    "agent_cli.koharu_bridge_port": ("Koharu 桥接端口", "bridge 模式下本地 127.0.0.1 OpenAI 兼容桥接监听端口，默认 18787"),
     # detector
     "detector.detector": ("检测模型", "气泡/文字框检测后端"),
     "detector.detection_size": ("检测分辨率", "检测前缩放到的目标尺寸，常用 1536 / 2048"),
@@ -172,6 +175,7 @@ CLI_CHOICES: dict[str, list[str]] = {
     "cdp_site": ["auto", "gemini", "chatgpt", "claude", "aistudio", "deepseek", "qwen"],
     "preset": list(EXPORT_PRESETS.keys()),
     "log_detail": ["standard", "detailed", "full"],
+    "koharu_mode": ["bridge", "external"],
 }
 
 

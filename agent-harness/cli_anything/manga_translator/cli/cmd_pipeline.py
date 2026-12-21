@@ -87,6 +87,25 @@ def pipeline() -> None:
 @click.option("--daemon-idle-timeout", type=int, default=600, show_default=True, help="Idle seconds before Agent GPU daemon auto-shuts down (0 = disable).")
 @click.option("--context-size", type=int, default=None, help="Previous translated pages to include as context (defaults to config.json cli.context_size).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
+@click.option(
+    "--koharu-mcp-url",
+    default=None,
+    help="Koharu MCP Streamable HTTP endpoint URL (defaults to agent_cli.koharu_mcp_url or http://127.0.0.1:7878/mcp).",
+)
+@click.option(
+    "--koharu-mode",
+    type=click.Choice(["bridge", "external"]),
+    default="bridge",
+    show_default=True,
+    help="Koharu translation integration mode: bridge (local OpenAI-compatible bridge) or external (per-stage MCP).",
+)
+@click.option(
+    "--koharu-bridge-port",
+    type=int,
+    default=18787,
+    show_default=True,
+    help="Local 127.0.0.1 port for Koharu OpenAI-compatible translation bridge.",
+)
 @add_engine_param_options
 @_PASS_STATE
 @_handle_errors
@@ -134,6 +153,9 @@ def pipeline_run(
     daemon_idle_timeout: int,
     context_size: Optional[int],
     overwrite: bool,
+    koharu_mcp_url: Optional[str],
+    koharu_mode: str,
+    koharu_bridge_port: int,
     **engine_kwargs: Any,
 ) -> None:
     """Execute the full automated manga translation workflow."""
@@ -216,6 +238,9 @@ def pipeline_run(
     api_model = _pick("api_model", api_model)
     api_base = _pick("api_base", api_base)
     overwrite = bool(_pick_engine("overwrite", "cli", "overwrite", overwrite))
+    koharu_mcp_url = _pick("koharu_mcp_url", koharu_mcp_url)
+    koharu_mode = str(_pick("koharu_mode", koharu_mode))
+    koharu_bridge_port = int(_pick("koharu_bridge_port", koharu_bridge_port))
 
     proj = _require_or_auto_project(state, inputs)
     if effective_via == "cdp":
@@ -274,6 +299,9 @@ def pipeline_run(
         api_base=api_base,
         overwrite=overwrite,
         config_overrides=engine_overrides or None,
+        koharu_mcp_url=koharu_mcp_url,
+        koharu_mode=koharu_mode,
+        koharu_bridge_port=koharu_bridge_port,
     )
     stages_keys = list((res.get("stages") or {}).keys())
     extra = f"status={res['status']}" if "status" in res else f"stages={stages_keys}"

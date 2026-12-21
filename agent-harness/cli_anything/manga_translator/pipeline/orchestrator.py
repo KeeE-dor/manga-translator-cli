@@ -194,6 +194,9 @@ def _run_generic_engine_pipeline(
     api_provider: Optional[str],
     api_model: Optional[str],
     api_base: Optional[str],
+    koharu_mode: str = "bridge",
+    koharu_bridge_port: int = 18787,
+    multimodal: bool = False,
     config_overrides: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
@@ -219,6 +222,89 @@ def _run_generic_engine_pipeline(
         "engine": engine_backend.name,
         "stages": {},
     }
+
+    if (
+        engine_backend.capabilities().supports_openai_bridge
+        and str(koharu_mode or "bridge").strip().lower() == "bridge"
+        and mode in {"cdp", "gemlatch", "api", "cmd"}
+        and hasattr(engine_backend, "run_bridge_pipeline")
+    ):
+        if mode == "cmd":
+            if not translate_cmd:
+                raise ValueError("translate_cmd is required for bridge mode with --via cmd.")
+            translator = get_translator("cmd", command=translate_cmd, shell=True)
+            eff_timeout = int(timeout_sec or 600)
+        elif mode == "cdp":
+            translator = get_translator(
+                "cdp",
+                cdp_port=cdp_port,
+                cdp_url=cdp_url,
+                cdp_site=cdp_site,
+            )
+            eff_timeout = int(gemlatch_timeout_sec or 240)
+        elif mode == "gemlatch":
+            translator = get_translator(
+                "gemlatch",
+                port=port,
+                cdp_port=cdp_port,
+                mention=mention,
+                web_model=web_model,
+                ui_mode=ui_mode,
+                gemlatch_bin=gemlatch_bin,
+            )
+            eff_timeout = int(gemlatch_timeout_sec or 600)
+        else:
+            translator = get_translator(
+                "api",
+                provider=api_provider,
+                model=api_model,
+                base_url=api_base,
+                config_overrides=merged_cfg or None,
+            )
+            eff_timeout = int(gemlatch_timeout_sec or 180)
+
+        supports_continue = bool(
+            translator.capabilities().supports_continue_chat
+            if hasattr(translator, "capabilities")
+            else False
+        )
+
+        def _bridge_translate_fn(
+            prompt: str,
+            attachments: Optional[list[str]],
+            continue_chat: bool,
+        ) -> Any:
+            if hasattr(translator, "translate_batch"):
+                return translator.translate_batch(
+                    prompt,
+                    attachments=attachments,
+                    continue_chat=continue_chat,
+                    timeout_sec=eff_timeout,
+                )
+            return translator.send_batch(
+                prompt,
+                attachments=attachments,
+                continue_chat=continue_chat,
+                timeout_sec=eff_timeout,
+            )
+
+        bridge_summary = engine_backend.run_bridge_pipeline(
+            image_paths,
+            translate_fn=_bridge_translate_fn,
+            supports_continue_chat=supports_continue,
+            multimodal=multimodal,
+            inpaint=inpaint,
+            no_render=no_render,
+            output_dir=output_dir,
+            save_to_chinese_dir=effective_chinese,
+            output_format=effective_format or "png",
+            bridge_port=koharu_bridge_port,
+            timeout_sec=timeout_sec,
+            log_path=create_gemlatch_log_path(prefix="koharu_bridge"),
+        )
+        if isinstance(bridge_summary, dict):
+            bridge_summary.setdefault("via", mode)
+        return bridge_summary
 
     with engine_backend.open_session(config_overrides=merged_cfg, timeout_sec=timeout_sec) as eng_session:
         # 1. Extract pages and collect TextBlock rows
@@ -466,10 +552,18 @@ def run_pipeline(
     config_overrides: Optional[dict[str, Any]] = None,
     engine: str = "mtu",
     idle_flush_sec: Optional[float] = None,
+    koharu_mcp_url: Optional[str] = None,
+    koharu_mode: str = "bridge",
+    koharu_bridge_port: int = 18787,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     engine_backend = resolve_engine_backend(engine)
     engine_key = str(engine or "mtu").strip().lower()
+    if engine_key != "mtu" and koharu_mcp_url:
+        try:
+            engine_backend = resolve_engine_backend(engine, mcp_url=koharu_mcp_url)
+        except TypeError:
+            pass
 
     mode = str(via or "gemlatch").strip().lower()
     if mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
@@ -490,6 +584,9 @@ def run_pipeline(
         return _run_generic_engine_pipeline(
             effective_project,
             engine_backend=engine_backend,
+            koharu_mode=koharu_mode,
+            koharu_bridge_port=koharu_bridge_port,
+            multimodal=multimodal,
             mode=mode,
             target_lang=target_lang,
             prompt_file=prompt_file,

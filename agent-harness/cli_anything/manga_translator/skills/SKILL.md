@@ -62,6 +62,24 @@ manga-translator-cli --json pipeline run "<dir>" --via api --inpaint --preset ch
 # Optional overrides: --api-provider openai|gemini|sakura --api-model <model> --api-base <url>
 ```
 
+## Koharu 0.127.x Engine (`--engine koharu`)
+
+Uses `cli-anything-koharu` over Koharu's local Streamable HTTP MCP endpoint (default `http://127.0.0.1:7878/mcp`):
+
+- **`bridge` mode (default)**: Starts a loopback-only OpenAI-compatible bridge on `http://127.0.0.1:18787/v1` (model ID `manga-translator-bridge`) so Koharu's native `detect -> recognize -> inpaint -> translate` pipeline and native Placement engine call back into `--via cdp|gemlatch|api|cmd`. Configure Koharu's OpenAI-compatible provider with Base URL `http://127.0.0.1:18787/v1` and model `manga-translator-bridge`.
+- **`external` mode**: Orchestrates Koharu stage-by-stage via MCP (`extract -> translate -> edit -> inpaint -> export`).
+
+```bash
+# Bridge mode (recommended: preserves Koharu native placement)
+manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode bridge --koharu-bridge-port 18787 --via cdp --cdp-site gemini --inpaint --preset chinese_png
+
+# External stage-by-stage mode
+manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode external --koharu-mcp-url http://127.0.0.1:7878/mcp --via cdp --inpaint --preset chinese_png
+
+# Standalone Koharu MCP CLI
+cli-anything-koharu --json doctor
+```
+
 ## Full Engine Parameters on CLI (No Desktop UI Needed)
 
 Every vision, OCR, inpainting, rendering, upscaling, colorization, and post-processing parameter from `manga_translator.config.Config` can be inspected, persisted, or overridden per command:
@@ -125,7 +143,7 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 | `region` | `list`, `set`, `delete` | Inspect/edit individual text regions (undoable via `session undo`) |
 | `style` | `list-presets`, `apply-preset` | Apply saved text style presets |
 | `render` | `presets`, `inpaint`, `run` | Mask-reuse inpainting and offscreen Qt rendering |
-| `pipeline` | `run [INPUTS...] [--engine mtu] --via agent\|gemlatch\|cdp\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent end-to-end automation |
+| `pipeline` | `run [INPUTS...] [--engine mtu\|koharu] [--koharu-mode bridge\|external] --via agent\|gemlatch\|cdp\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent or Koharu bridge/external end-to-end automation |
 | `doctor` | `doctor [--no-api] [--no-gemlatch]` | Check Python/CUDA, packages, configs, models, API, and GemLatch health |
 
 ## Safety Rules

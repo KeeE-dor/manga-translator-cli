@@ -172,6 +172,9 @@
     "log_detail": "full",
     "log_readable": true,
     "cdp_site": "auto",
-    "cdp_url": null
+    "cdp_url": null,
+    "koharu_mcp_url": "http://127.0.0.1:7878/mcp",
+    "koharu_mode": "bridge",
+    "koharu_bridge_port": 18787
   }
 }

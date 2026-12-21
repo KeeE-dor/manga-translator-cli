@@ -84,6 +84,9 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "api_base": None,
     "log_detail": "full",
     "log_readable": True,
+    "koharu_mcp_url": "http://127.0.0.1:7878/mcp",
+    "koharu_mode": "bridge",
+    "koharu_bridge_port": 18787,
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(

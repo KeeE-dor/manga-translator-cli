@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional
 
 from cli_anything.manga_translator.contracts.models import EngineCapabilities
 from cli_anything.manga_translator.contracts.protocols import EngineBackend
+from cli_anything.manga_translator.engines.koharu.engine import KoharuEngine
 from cli_anything.manga_translator.engines.mtu.engine import MtuEngine
 
 _ENGINE_REGISTRY: dict[str, Callable[..., Any]] = {}
@@ -66,6 +67,13 @@ register_engine(
     "mtu",
     MtuEngine,
     capabilities=MtuEngine.CAPABILITIES,
+)
+
+
+register_engine(
+    "koharu",
+    KoharuEngine,
+    capabilities=KoharuEngine.CAPABILITIES,
 )
 
 

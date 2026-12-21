@@ -259,9 +259,16 @@ def _check_engine(root: Optional[Path], cli_cfg: dict[str, Any]) -> dict[str, An
     """Query ``engines.registry`` for the active ``agent_cli.engine`` and run its health check."""
     engine_name = str(cli_cfg.get("engine") or "mtu").strip().lower() or "mtu"
     available = list_engines()
+    koharu_mcp_url = cli_cfg.get("koharu_mcp_url")
     try:
         try:
-            engine = get_engine(engine_name, repo_root=root)
+            if koharu_mcp_url and engine_name != "mtu":
+                try:
+                    engine = get_engine(engine_name, mcp_url=koharu_mcp_url)
+                except TypeError:
+                    engine = get_engine(engine_name, repo_root=root)
+            else:
+                engine = get_engine(engine_name, repo_root=root)
         except TypeError:
             engine = get_engine(engine_name)
     except KeyError:
@@ -319,6 +326,20 @@ def _check_engine(root: Optional[Path], cli_cfg: dict[str, Any]) -> dict[str, An
     if ok:
         summary = f"Engine '{engine_name}' ready ({detail})" if detail else f"Engine '{engine_name}' ready"
         return _make_check("engine", "ok", summary, details=details)
+
+    if engine_name == "koharu":
+        if error == "koharu_harness_missing":
+            hint = "Install the Koharu harness with `pip install -e ./koharu-harness` or switch via `config cli-set engine mtu`."
+        else:
+            mcp_hint_url = str(extra.get("mcp_url") or koharu_mcp_url or "http://127.0.0.1:7878/mcp")
+            hint = f"Start Koharu 0.127.x with MCP enabled at {mcp_hint_url}, or switch via `config cli-set engine mtu`."
+        return _make_check(
+            "engine",
+            "warn",
+            f"Engine 'koharu' not reachable: {error or detail or 'MCP unavailable'}",
+            details=details,
+            fix_hint=hint,
+        )
 
     return _make_check(
         "engine",

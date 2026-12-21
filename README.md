@@ -58,6 +58,16 @@ manga-translator-cli --json config cli-set engine mtu    # 默认视觉/OCR/修�
 # 3b. 单次运行指定引擎后端（默认遵循 agent_cli.engine）
 manga-translator-cli --json pipeline run "D:\manga\ch01" --engine mtu --via agent --inpaint --preset chinese_png
 
+# 3c. 使用 Koharu 0.127.x 引擎（--engine koharu）
+# Bridge 模式（默认）：启动本地 127.0.0.1:18787/v1 OpenAI 兼容桥接，Koharu 原生执行检测/识别/修图/排版并回调本地翻译通道
+# 在 Koharu 设置中添加 OpenAI 兼容自定义模型：Base URL = http://127.0.0.1:18787/v1 ，Model = manga-translator-bridge
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --koharu-mode bridge --koharu-bridge-port 18787 --via cdp --cdp-site gemini --inpaint --preset chinese_png
+# External 模式：由 CLI 逐阶段驱动 Koharu MCP（extract -> 外部翻译 -> edit 写回 -> inpaint -> export）
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine koharu --koharu-mode external --koharu-mcp-url http://127.0.0.1:7878/mcp --via cdp --inpaint --preset chinese_png
+# 也可使用独立伴生 CLI 直接操作 Koharu MCP：
+cli-anything-koharu --json doctor
+cli-anything-koharu --json project status
+
 # 4. 查看与修改全部引擎参数（无需打开桌面端）
 manga-translator-cli config list-params --section detector
 manga-translator-cli config engine-set detector.detector koharu_layout_highres
@@ -80,7 +90,7 @@ manga-translator-cli --json --project "D:\manga\ch01\manga_translator_work\cli_p
 
 - `contracts/`：核心协议与数据结构（`EngineBackend`、`TranslatorBackend`、`HealthStatus`、`EXPORT_PRESETS` 等）。
 - `infra/`：持久化配置、项目存储、会话撤销/重做、术语表与运行日志等基础设施。
-- `engines/`：视觉/OCR/修图/渲染引擎后端及注册表（`engines/registry.py`，默认注册 `mtu`）。
+- `engines/`：视觉/OCR/修图/渲染引擎后端及注册表（`engines/registry.py`，默认注册 `mtu` 与 `koharu`）。
 - `translators/`：翻译通道后端及注册表（`translators/registry.py`，支持 `agent`、`gemlatch`、`cdp`、`api`、`cmd`、`builtin`）。
 - `pipeline/`：阶段编排、三路并发调度与本地译后 QA，仅通过协议与注册表解耦调用引擎与翻译器。
 - `diagnostics/`、`ui/`、`cli/`：环境体检（`doctor`）、可视化配置编辑器（`config ui`）及拆分后的 Click 命令模块。
