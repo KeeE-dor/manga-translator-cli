@@ -17,10 +17,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS
+from cli_anything.manga_translator.infra.lifecycle import Heartbeat, is_pid_alive
+from cli_anything.manga_translator.infra.lifecycle import (
+    write_state as _atomic_write_json,
+)
 from cli_anything.manga_translator.infra.paths import deep_merge_dict, find_repo_root
 from cli_anything.manga_translator.infra.run_logger import (
     append_run_log as append_gemlatch_log,
+)
+from cli_anything.manga_translator.infra.run_logger import (
     create_run_log_path as create_gemlatch_log_path,
+)
+from cli_anything.manga_translator.infra.run_logger import (
     get_readable_log_path,
 )
 from cli_anything.manga_translator.utils.manga_backend import PersistentBackendWorker
@@ -31,12 +39,6 @@ AGENT_DAEMON_FILENAME = "agent_daemon.json"
 def get_agent_daemon_path(work_dir: Path) -> Path:
     return Path(work_dir) / AGENT_DAEMON_FILENAME
 
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
 
 
 def _remove_file_quiet(path: Path) -> None:
@@ -91,7 +93,7 @@ class _DaemonState:
 
         self.current_task: Optional[dict[str, Any]] = None
         self.render_in_flight: int = 0
-        self.last_activity: float = time.monotonic()
+        self.heartbeat = Heartbeat()
 
         for idx in init_data.get("prefetch_pages") or []:
             pidx = int(idx)
@@ -116,7 +118,7 @@ class _DaemonState:
         return img_path.parent / "manga_translator_work" / "json" / f"{img_path.stem}_translations.json"
 
     def _touch(self) -> None:
-        self.last_activity = time.monotonic()
+        self.heartbeat.touch()
 
     def status_dict(self) -> dict[str, Any]:
         with self.cond:
@@ -138,7 +140,7 @@ class _DaemonState:
                 "failed_extract": dict(self.failed_extract),
                 "failed_render": dict(self.failed_render),
                 "current_task": dict(self.current_task) if self.current_task else None,
-                "idle_seconds": round(max(0.0, time.monotonic() - self.last_activity), 3),
+                "idle_seconds": round(self.heartbeat.elapsed(), 3),
                 "log_file": self.log_file,
                 "readable_log_file": self.readable_log_file,
                 "worker_log_file": self.worker_log_file,
@@ -535,8 +537,7 @@ class _DaemonState:
                     or bool(self.render_queue)
                     or bool(self.prefetch_extract)
                 )
-                elapsed = time.monotonic() - self.last_activity
-                if not busy and elapsed >= self.idle_timeout:
+                if self.heartbeat.expired(self.idle_timeout, busy=busy):
                     self._shutdown_reason = "idle_timeout"
                     self.shutdown_requested = True
                     self.cond.notify_all()
@@ -795,7 +796,7 @@ def stop_daemon(work_dir: Path, *, force: bool = False) -> bool:
             stopped = False
 
     pid = info.get("pid")
-    if force and (not stopped or connect_daemon(work_path) is not None) and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+    if force and (not stopped or connect_daemon(work_path) is not None) and isinstance(pid, int) and pid > 0 and pid != os.getpid() and is_pid_alive(pid):
         try:
             if os.name == "nt":
                 subprocess.run(

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -29,6 +27,15 @@ from cli_anything.manga_translator.engines.koharu.openai_bridge import (
     DEFAULT_KOHARU_BRIDGE_PORT,
     KoharuOpenAiBridge,
     extract_json_object_text,
+)
+from cli_anything.manga_translator.infra.lifecycle import (
+    Heartbeat,
+    is_pid_alive,
+    terminate_pid,
+    wait_pid_exit,
+)
+from cli_anything.manga_translator.infra.lifecycle import (
+    write_state as _write_json_atomic,
 )
 
 _CODE_FENCE_RE = re.compile(r"```(?:json|JSON|tsv|TSV|text)?\s*(?P<body>.*?)\s*```", re.DOTALL)
@@ -241,7 +248,7 @@ class KoharuAgentBridgeController:
         self.batches_dir: Path = Path(batches_dir)
         self._batch_counter: int = 0
         self._active_messages: Optional[list[dict[str, Any]]] = None
-        self._last_heartbeat_mono: float = time.monotonic()
+        self.heartbeat = Heartbeat()
 
         self.state: dict[str, Any] = {
             "status": "starting",
@@ -261,12 +268,12 @@ class KoharuAgentBridgeController:
             self._active_messages = list(messages) if messages is not None else None
 
     def _touch_heartbeat_locked(self) -> None:
-        self._last_heartbeat_mono = time.monotonic()
+        self.heartbeat.touch()
         self.state["last_heartbeat_ts"] = time.time()
 
     def is_idle_expired(self) -> bool:
         with self.lock:
-            return (time.monotonic() - self._last_heartbeat_mono) >= self.idle_timeout_sec
+            return self.heartbeat.expired(self.idle_timeout_sec)
 
     def translate_fn(
         self,
@@ -499,12 +506,6 @@ def _collect_exported_files(export_res: Any, dest_dir: Path, before_names: set[s
     return files
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
 
 def run_daemon_main(config_path: Path) -> None:
     """Run the Koharu agent bridge daemon until completion, abort, or idle timeout."""
@@ -714,100 +715,6 @@ def run_daemon_main(config_path: Path) -> None:
 
             # Allow CLI to read final completed/error state before clean shutdown & config restore.
             time.sleep(1.5 if not ctrl.aborted else 0.3)
-
-
-def is_pid_alive(pid: int) -> bool:
-    """Return True if a process with ``pid`` is currently running."""
-    try:
-        pid_int = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid_int <= 0:
-        return False
-    if sys.platform == "win32":
-        kernel32 = ctypes.windll.kernel32
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        ERROR_ACCESS_DENIED = 5
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
-        if not handle:
-            err = kernel32.GetLastError()
-            return err == ERROR_ACCESS_DENIED
-        try:
-            exit_code = ctypes.c_ulong(0)
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            return bool(ok) and int(exit_code.value) == STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid_int, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def wait_pid_exit(pid: int, timeout: float = 5.0) -> bool:
-    """Poll until ``pid`` exits or ``timeout`` seconds elapse. Returns True if exited."""
-    try:
-        pid_int = int(pid)
-    except (TypeError, ValueError):
-        return True
-    if pid_int <= 0:
-        return True
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    while is_pid_alive(pid_int):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
-    return True
-
-
-def terminate_pid(pid: int) -> None:
-    """Best-effort force-terminate ``pid`` across Windows and POSIX."""
-    try:
-        pid_int = int(pid)
-    except (TypeError, ValueError):
-        return
-    if pid_int <= 0 or not is_pid_alive(pid_int):
-        return
-    if sys.platform == "win32":
-        try:
-            kernel32 = ctypes.windll.kernel32
-            PROCESS_TERMINATE = 0x0001
-            handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid_int)
-            if handle:
-                try:
-                    if kernel32.TerminateProcess(handle, 1):
-                        return
-                finally:
-                    kernel32.CloseHandle(handle)
-        except Exception:
-            pass
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid_int), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
-        except Exception:
-            pass
-        return
-
-    try:
-        os.kill(pid_int, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    if not wait_pid_exit(pid_int, timeout=1.0):
-        try:
-            os.kill(pid_int, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
 
 
 def _is_loopback_port_available(port: int) -> bool:

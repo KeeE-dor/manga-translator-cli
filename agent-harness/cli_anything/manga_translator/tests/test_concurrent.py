@@ -118,3 +118,22 @@ def test_engine_route_precedence_and_fallback():
     assert select_strategy(engine, "api", "bridge") is EngineStrategy.BRIDGE
     engine.run_bridge_pipeline = None
     assert select_strategy(engine, "api", "bridge") is EngineStrategy.EXTERNAL
+
+
+def test_shared_daemon_lifecycle(tmp_path, monkeypatch):
+    import json
+    from cli_anything.manga_translator.infra import lifecycle
+
+    clock = iter([0, 5, 6, 7, 8])
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: next(clock))
+    beat = lifecycle.Heartbeat()
+    assert not beat.expired(3, busy=True)
+    assert beat.expired(3)
+    beat.touch()
+    assert not beat.expired(3)
+    monkeypatch.undo()
+    path = tmp_path / "nested" / "session.json"
+    lifecycle.write_state(path, {"page": 1})
+    lifecycle.write_state(path, {"page": 2})
+    assert json.loads(path.read_text()) == {"page": 2}
+    assert list(path.parent.iterdir()) == [path]

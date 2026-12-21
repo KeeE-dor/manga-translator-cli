@@ -1372,9 +1372,8 @@ class KoharuEngine:
             "session_started_at": time.time(),
         }
         session_path = self._agent_session_path(project)
-        tmp_session = session_path.with_suffix(".json.tmp")
-        tmp_session.write_text(json.dumps(session_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp_session.replace(session_path)
+        from cli_anything.manga_translator.infra.lifecycle import write_state
+        write_state(session_path, session_data)
 
         wait_deadline = time.monotonic() + float(timeout_sec)
         last_resp: dict[str, Any] = {"status": "starting", "pending": None}

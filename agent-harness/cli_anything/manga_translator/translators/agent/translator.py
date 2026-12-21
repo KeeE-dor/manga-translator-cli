@@ -19,7 +19,10 @@ from cli_anything.manga_translator.core.manifest import (
     load_context_size_default,
     parse_patch_text,
 )
-from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
+from cli_anything.manga_translator.core.project import (
+    parse_pages_spec,
+    refresh_project_pages,
+)
 from cli_anything.manga_translator.infra.glossary import (
     NEW_TERMS_END_MARKER,
     NEW_TERMS_START_MARKER,
@@ -27,12 +30,17 @@ from cli_anything.manga_translator.infra.glossary import (
     load_extract_glossary_default,
     parse_new_terms_block,
 )
+from cli_anything.manga_translator.infra.lifecycle import write_state as _save_session
 from cli_anything.manga_translator.infra.paths import find_repo_root
 from cli_anything.manga_translator.infra.run_logger import (
     append_run_log as append_gemlatch_log,
+)
+from cli_anything.manga_translator.infra.run_logger import (
     build_config_snapshot,
-    create_run_log_path as create_gemlatch_log_path,
     get_readable_log_path,
+)
+from cli_anything.manga_translator.infra.run_logger import (
+    create_run_log_path as create_gemlatch_log_path,
 )
 from cli_anything.manga_translator.translators.agent.daemon import (
     connect_daemon,
@@ -71,12 +79,6 @@ def get_agent_session_path(project: dict[str, Any]) -> Path:
 def _get_batches_dir(project: dict[str, Any]) -> Path:
     return _project_work_dir(project) / AGENT_BATCHES_DIRNAME
 
-
-def _save_session(session_path: Path, state: dict[str, Any]) -> None:
-    session_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = session_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(session_path)
 
 
 def _load_session(project: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
@@ -170,7 +172,9 @@ def _find_next_untranslated_batch(
             except Exception:
                 missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
                 if missing_extract:
-                    from cli_anything.manga_translator.pipeline.orchestrator import run_extract
+                    from cli_anything.manga_translator.pipeline.orchestrator import (
+                        run_extract,
+                    )
 
                     run_extract(
                         project,
@@ -181,7 +185,9 @@ def _find_next_untranslated_batch(
         else:
             missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
             if missing_extract:
-                from cli_anything.manga_translator.pipeline.orchestrator import run_extract
+                from cli_anything.manga_translator.pipeline.orchestrator import (
+                    run_extract,
+                )
 
                 run_extract(
                     project,
@@ -492,7 +498,11 @@ def start_agent_session(
     daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Extract missing pages, initialize a stateful Agent self-translation session, and emit batch 1."""
-    from cli_anything.manga_translator.pipeline.orchestrator import render, run_extract, run_inpaint
+    from cli_anything.manga_translator.pipeline.orchestrator import (
+        render,
+        run_extract,
+        run_inpaint,
+    )
 
     pages = project.get("pages") or []
     selected_indices = parse_pages_spec(pages_spec, len(pages)) if pages_spec else list(range(len(pages)))
