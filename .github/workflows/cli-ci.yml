@@ -47,7 +47,7 @@ jobs:
 
       - name: Run CLI core unit tests
         run: |
-          python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py koharu-harness/cli_anything/koharu/tests/test_core.py koharu-harness/cli_anything/koharu/tests/test_full_e2e.py -v
+          python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py agent-harness/cli_anything/manga_translator/tests/test_concurrent.py koharu-harness/cli_anything/koharu/tests/test_core.py koharu-harness/cli_anything/koharu/tests/test_full_e2e.py -v
 
       - name: Smoke test CLI doctor and help
         run: |

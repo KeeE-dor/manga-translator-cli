@@ -7975,3 +7975,95 @@ def test_cdp_thinking_stall_without_stop_button_and_meta_passthrough(
     captured = capsys.readouterr()
     assert "skip_missing=True" in captured.err
     assert "02" in captured.err
+
+
+def test_work_and_export_collisions(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.pipeline.batch_executor import validate_render_paths
+
+    first = _write_dummy_image(tmp_path / "a" / "1.jpg")
+    second = _write_dummy_image(tmp_path / "a" / "1.png")
+    with pytest.raises(ValueError, match="Shared translation JSON"):
+        create_project([str(first), str(second)], profile="default")
+    third = _write_dummy_image(tmp_path / "b" / "1.png")
+    with pytest.raises(ValueError, match="Conflicting render output"):
+        validate_render_paths([str(first), str(third)], str(tmp_path / "out"), "png")
+    validate_render_paths([str(first), str(third)], None, "png")
+
+
+def test_refresh_invalid_artifacts(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.pipeline.batch_executor import page_has_json_and_regions
+
+    image = _write_dummy_image(tmp_path / "1.png")
+    project = create_project([str(image)], profile="default")
+    page = project["pages"][0]
+    page["inpainted_path"] = str(tmp_path / "deleted.png")
+    page["output_path"] = str(tmp_path / "deleted.png")
+    path = _write_page_json(image, [])
+    refresh_project_pages(project)
+    assert page["inpainted_path"] is None and page["output_path"] is None
+    assert page_has_json_and_regions(page) == (True, [])
+    for invalid in ("{", "{}", '{"page":{"regions":"bad"}}'):
+        path.write_text(invalid, encoding="utf-8")
+        refresh_project_pages(project)
+        assert page["status"] == "corrupted"
+        assert page_has_json_and_regions(page) == (False, [])
+
+
+def test_clipped_page_range() -> None:
+    assert parse_pages_spec("10000000-1", 3) == [1, 2]
+
+
+def test_cmd_invalid_utf8() -> None:
+    from cli_anything.manga_translator.translators.cmd import CmdTranslator, CmdTranslateError
+
+    command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes([255]))"]
+    with pytest.raises(CmdTranslateError, match="UTF-8"):
+        CmdTranslator(command=command, shell=False).translate_batch("test")
+
+
+@pytest.mark.parametrize("old_file", [True, False])
+def test_render_requires_success_and_file(tmp_path: Path, old_file: bool) -> None:
+    image = _write_dummy_image(tmp_path / "1.png")
+    _write_page_json(image, [])
+    project = create_project([str(image)], profile="default")
+    output = tmp_path / "Chinese" / "1.png"
+    if old_file:
+        _write_dummy_image(output)
+
+    class Worker(_FakeWorker):
+        def run_stage(self, stage, image_paths, **kwargs):
+            assert stage == "render"
+            return {"ok": not old_file, "items": [{"output_path": str(output)}]}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        result = export_mod.run_concurrent_pipeline(
+            project, overwrite=True, inpaint=False,
+            worker_factory=lambda: Worker([], threading.Event(), threading.Event(), project["pages"]),
+        )
+    assert not result["ok"] and not result["stages"]["render"]["ok"]
+    assert result["rendered_pages"] == 0
+    assert result["failed_pages"][0]["stage"] == "render"
+
+
+def test_extract_requires_valid_json(tmp_path: Path) -> None:
+    image = _write_dummy_image(tmp_path / "1.png")
+    project = create_project([str(image)], profile="default")
+
+    class Worker(_FakeWorker):
+        def run_stage(self, stage, image_paths, **kwargs):
+            assert stage == "extract"
+            return {"ok": True, "items": []}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        result = export_mod.run_concurrent_pipeline(
+            project, worker_factory=lambda: Worker([], threading.Event(), threading.Event(), project["pages"]),
+        )
+    assert not result["ok"] and not result["stages"]["extract"]["ok"]
+    assert result["extracted_pages"] == 0
+    assert result["failed_pages"][0]["reason"] == "missing_or_invalid_json"

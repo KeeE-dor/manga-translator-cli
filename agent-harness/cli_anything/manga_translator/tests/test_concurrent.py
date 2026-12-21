@@ -1,0 +1,105 @@
+"""Concurrent pipeline contract tests without a GPU or network."""
+
+from contextlib import nullcontext
+from queue import Queue
+from threading import Event
+
+from cli_anything.manga_translator.contracts.models import (
+    HealthStatus,
+    TranslateReply,
+    TranslatorCapabilities,
+)
+from cli_anything.manga_translator.core.project import create_project
+from cli_anything.manga_translator.pipeline.batching import TranslationBatch, pull_batch
+from cli_anything.manga_translator.pipeline.concurrent_runner import (
+    run_concurrent_pipeline,
+)
+from cli_anything.manga_translator.tests.test_core import (
+    _write_dummy_image,
+    _write_page_json,
+)
+from cli_anything.manga_translator.translators import registry
+
+
+def test_batch_queue_preserves_order_and_end_marker():
+    source = Queue()
+    for item in (3, 1, 4, None):
+        source.put(item)
+    stop = Event()
+    assert pull_batch(source, stop, 2, 0) == ([3, 1], False)
+    assert pull_batch(source, stop, 2, 0) == ([4], True)
+    stop.set()
+    assert pull_batch(source, stop, 2, 0) == ([], False)
+
+
+def test_retry_partition_recomputed_after_partial_reply():
+    batch = TranslationBatch(active_pages=[4, 7, 2])
+    batch.missing_info = {"missing_regions": [(7, 3), (7, 5), (4, 1)]}
+    batch.partition()
+    assert batch.done_pages == [2]
+    assert batch.fallback_pages == [4, 7]
+    batch.missing_info = {}
+    batch.partition()
+    assert batch.done_pages == [4, 7, 2]
+    assert not batch.fallback_pages
+
+
+def test_registered_transport_runs_without_gateway(tmp_path, monkeypatch):
+    image = _write_dummy_image(tmp_path / "1.png")
+    _write_page_json(image, [{"text": "hello", "translation": ""}])
+    project = create_project([str(image)], profile="default")
+    calls = []
+
+    class Offline:
+        def health_check(self):
+            return HealthStatus(ok=True)
+
+        def translate_batch(self, prompt, **kwargs):
+            calls.append(prompt)
+            return TranslateReply(text="<<<TRANSLATIONS_START>>>\n#P0\n0\t你好\n<<<TRANSLATIONS_END>>>")
+
+    for key in ("_TRANSLATOR_REGISTRY", "_TRANSLATOR_CAPABILITIES"):
+        monkeypatch.setattr(registry, key, getattr(registry, key).copy())
+    registry.register_translator(
+        "offline", Offline, capabilities=TranslatorCapabilities(name="offline", supports_concurrent=True)
+    )
+    result = run_concurrent_pipeline(
+        project, via="offline", no_render=True, inpaint=False, worker_factory=nullcontext
+    )
+    assert result["ok"] and len(calls) == 1
+    assert result["stages"]["translate_offline"]["translated_pages"] == 1
+    assert result["qa_report"]["empty_count"] == 0
+
+
+def test_zero_retry_budget_still_allows_first_fallback():
+    from cli_anything.manga_translator.pipeline.batching import retry_attempts
+
+    assert not retry_attempts(0)
+    assert list(retry_attempts(0, fallback=True)) == [1]
+    assert list(retry_attempts(2)) == [1, 2]
+
+
+def test_missing_json_after_enqueue_marks_translation_failed(tmp_path, monkeypatch):
+    from cli_anything.manga_translator.pipeline import concurrent_runner as runner
+
+    image = _write_dummy_image(tmp_path / "1.png")
+    _write_page_json(image, [{"text": "hello", "translation": ""}])
+    project = create_project([str(image)], profile="default")
+    read = runner.page_has_json_and_regions
+    reads = iter([True, False])
+
+    def disappear(page):
+        return read(page) if next(reads, False) else (False, [])
+
+    monkeypatch.setattr(runner, "page_has_json_and_regions", disappear)
+    result = run_concurrent_pipeline(
+        project,
+        via="cdp",
+        no_render=True,
+        inpaint=False,
+        worker_factory=nullcontext,
+        invoke_gemlatch_fn=lambda *args, **kwargs: None,
+    )
+    assert not result["ok"]
+    assert not result["stages"]["translate_cdp"]["ok"]
+    assert result["failed_pages"] == [{"page": 0, "stage": "translate", "reason": "missing_translations_json"}]

@@ -18,6 +18,19 @@ from cli_anything.manga_translator.contracts.models import (
 )
 
 
+def run_utf8_command(command: Any, prompt: str, *, env: Optional[dict[str, str]] = None,
+                     **kwargs: Any) -> subprocess.CompletedProcess:
+    """Decode stdout here so Windows pipe reader threads cannot swallow codec errors."""
+    child_env = os.environ.copy()
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    child_env.update(env or {})
+    result = subprocess.run(command, input=prompt.encode("utf-8"), capture_output=True,
+                            env=child_env, **kwargs)
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
+    result.stdout = result.stdout.decode("utf-8", errors="replace" if result.returncode else "strict")
+    return result
+
+
 class CmdTranslateError(MangaCliError):
     """Structured error raised when an external command translator fails."""
 
@@ -142,25 +155,17 @@ class CmdTranslator:
         else:
             exec_cmd = [str(part) for part in cmd]
 
-        run_env = None
-        if self.env is not None:
-            run_env = dict(os.environ)
-            run_env.update(self.env)
-
         t0 = time.monotonic()
         try:
-            proc = subprocess.run(
-                exec_cmd,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+            proc = run_utf8_command(
+                exec_cmd, prompt,
                 timeout=max(1, int(timeout_sec)),
                 cwd=self.cwd,
-                env=run_env,
+                env=self.env,
                 shell=use_shell,
             )
+        except UnicodeDecodeError as exc:
+            raise CmdTranslateError("Translator stdout must be UTF-8.", error="cmd_encoding_error") from exc
         except subprocess.TimeoutExpired as exc:
             raise CmdTranslateError(
                 f"External translator command timed out after {timeout_sec}s.",

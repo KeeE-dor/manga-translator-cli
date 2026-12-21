@@ -23,12 +23,15 @@ from cli_anything.manga_translator.infra.run_logger import get_readable_log_path
 from cli_anything.manga_translator.pipeline.batch_executor import (
     _make_cdp_invoke_adapter,
     build_batch_payload,
+    validate_render_paths,
     resolve_engine_backend,
     select_image_paths,
     sync_stage_items_into_project,
 )
+from cli_anything.manga_translator.translators.registry import supports_concurrent
 from cli_anything.manga_translator.pipeline.concurrent_runner import run_concurrent_pipeline
 from cli_anything.manga_translator.pipeline.qa_audit import audit_project_translations
+from cli_anything.manga_translator.translators.cmd import run_utf8_command
 from cli_anything.manga_translator.translators.gemlatch import (
     GemlatchError,
     _build_task_prompt,
@@ -126,6 +129,7 @@ def render(
         effective_chinese = False
     effective_format = output_format if output_format is not None else preset_cfg["output_format"]
 
+    validate_render_paths(image_paths, output_dir, effective_format)
     report = engine_backend.run_stage(
         "render",
         image_paths,
@@ -638,10 +642,15 @@ def run_pipeline(
             pass
 
     mode = str(via or "gemlatch").strip().lower()
-    if mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
+    concurrent_transport = concurrent and engine_key == "mtu" and supports_concurrent(mode)
+    if not concurrent_transport and mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
         raise ValueError(
             f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, cdp, agent, api, cmd, or builtin."
         )
+
+    if output_dir and not no_render and preset in EXPORT_PRESETS:
+        _, paths = select_image_paths(project, pages_spec)
+        validate_render_paths(paths, output_dir, EXPORT_PRESETS[preset]["output_format"])
 
     effective_project = project
     if config_overrides:
@@ -715,7 +724,7 @@ def run_pipeline(
             context_size=context_size,
         )
 
-    if mode in {"gemlatch", "cdp", "api"} and concurrent:
+    if concurrent_transport:
         return run_concurrent_pipeline(
             effective_project,
             target_lang=target_lang,
@@ -863,18 +872,13 @@ def run_pipeline(
         cmd_t0 = time.monotonic()
         if manifest["tsv"].strip():
             try:
-                proc = subprocess.run(
-                    translate_cmd,
-                    input=manifest["tsv"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+                proc = run_utf8_command(
+                    translate_cmd, manifest["tsv"],
                     shell=True,
                     timeout=timeout_sec,
                     check=False,
                 )
-            except (OSError, subprocess.SubprocessError) as exc:
+            except (OSError, UnicodeDecodeError, subprocess.SubprocessError) as exc:
                 summary["ok"] = False
                 summary["stages"]["translate_cmd"] = {
                     "ok": False,

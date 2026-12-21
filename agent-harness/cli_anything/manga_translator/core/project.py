@@ -167,30 +167,44 @@ def resolve_page_artifacts(image_path: str | Path, *, output_format: Optional[st
     }
 
 
+def validate_work_paths(images: list[Path]) -> None:
+    owners: dict[Path, Path] = {}
+    for image in images:
+        key = image.resolve().with_suffix("")
+        previous = owners.setdefault(key, image)
+        if previous != image:
+            raise ValueError(f"Shared translation JSON for {previous} and {image}. Rename one image.")
+
+
+def read_page_regions(path: Path) -> Optional[list[dict[str, Any]]]:
+    """Return None for missing or malformed data, [] for a valid blank page."""
+    try:
+        root = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(root, dict) or not root:
+        return None
+    entry = next(iter(root.values()))
+    regions = entry.get("regions") if isinstance(entry, dict) else entry
+    if not isinstance(regions, list) or not all(isinstance(r, dict) for r in regions):
+        return None
+    return regions
+
+
 def _infer_page_status(image_path: str, json_path: Optional[str], output_path: Optional[str], inpainted_path: Optional[str]) -> str:
     """Infer a concise lifecycle status label for a project page."""
+    regions = None
+    if json_path and Path(json_path).is_file():
+        regions = read_page_regions(Path(json_path))
+        if regions is None:
+            return "corrupted"
     if output_path and Path(output_path).is_file():
         return "rendered"
-    if json_path and Path(json_path).is_file():
-        try:
-            with open(json_path, "r", encoding="utf-8") as handle:
-                raw = json.load(handle)
-            if isinstance(raw, dict) and raw:
-                entry = next(iter(raw.values()))
-                regions = entry.get("regions", []) if isinstance(entry, dict) else (entry if isinstance(entry, list) else [])
-                if regions:
-                    translated = sum(
-                        1
-                        for reg in regions
-                        if isinstance(reg, dict) and str(reg.get("translation") or "").strip()
-                    )
-                    if translated == len(regions):
-                        return "translated"
-                    if translated > 0:
-                        return "partial"
-                return "extracted"
-        except (OSError, json.JSONDecodeError, ValueError):
-            return "extracted"
+    if regions is not None:
+        translated = sum(bool(str(reg.get("translation") or "").strip()) for reg in regions)
+        if translated:
+            return "translated" if translated == len(regions) else "partial"
+        return "extracted"
     if inpainted_path and Path(inpainted_path).is_file():
         return "inpainted"
     if Path(image_path).is_file():
@@ -227,6 +241,7 @@ def create_project(
     if not images:
         raise ValueError("No supported image files found in the provided input paths.")
 
+    validate_work_paths(images)
     now = _utc_now_iso()
     merged_overrides = copy.deepcopy(PROJECT_PROFILES[profile]["config_overrides"])
     if config_overrides:
@@ -291,6 +306,7 @@ def open_project(path: str | Path) -> dict[str, Any]:
     if "pages" not in data or not isinstance(data["pages"], list):
         raise ValueError(f"Project file is missing a valid 'pages' list: {project_path}")
 
+    validate_work_paths([Path(page["image_path"]) for page in data["pages"] if page.get("image_path")])
     data.setdefault("schema_version", SCHEMA_VERSION)
     data.setdefault("profile", "default")
     data.setdefault("config_overrides", {})
@@ -316,10 +332,10 @@ def refresh_project_pages(project: dict[str, Any]) -> dict[str, Any]:
             continue
         artifacts = resolve_page_artifacts(img_path, output_format=fmt)
         page["json_path"] = artifacts["json_path"]
-        if artifacts["inpainted_path"] is not None:
-            page["inpainted_path"] = artifacts["inpainted_path"]
-        if artifacts["output_path"] is not None:
-            page["output_path"] = artifacts["output_path"]
+        for key in ("inpainted_path", "output_path"):
+            existing = page.get(key)
+            if not existing or not Path(existing).is_file():
+                page[key] = artifacts[key]
         page["status"] = _infer_page_status(
             img_path,
             page.get("json_path"),
@@ -348,9 +364,7 @@ def parse_pages_spec(spec: Optional[str], total_pages: int) -> list[int]:
             start, end = int(left), int(right)
             if start > end:
                 start, end = end, start
-            for idx in range(start, end + 1):
-                if 0 <= idx < total_pages:
-                    indices.add(idx)
+            indices.update(range(start, min(end + 1, total_pages)))
         else:
             if not part.isdigit():
                 raise ValueError(f"Invalid page index '{part}' in specification '{spec}'. Expected non-negative integer.")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -12,7 +11,7 @@ from cli_anything.manga_translator.core.manifest import (
     get_work_json_path,
     is_punctuation_only,
 )
-from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
+from cli_anything.manga_translator.core.project import parse_pages_spec, read_page_regions, refresh_project_pages
 from cli_anything.manga_translator.engines.registry import get_engine
 from cli_anything.manga_translator.translators.gemlatch import GemlatchError
 from cli_anything.manga_translator.translators.registry import get_translator_capabilities
@@ -73,24 +72,8 @@ def page_has_json_and_regions(page: dict[str, Any]) -> tuple[bool, list[dict[str
     """Return ``(has_json, regions)`` for a project page entry."""
     image_path = str(page.get("image_path") or "")
     jp = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(image_path)
-    if not jp.is_file():
-        return False, []
-    try:
-        root = json.loads(jp.read_text(encoding="utf-8"))
-    except Exception:
-        return False, []
-    if not isinstance(root, dict) or not root:
-        return False, []
-    entry = root[next(iter(root.keys()))]
-    if isinstance(entry, list):
-        regions = entry
-    elif isinstance(entry, dict):
-        regions = entry.get("regions") or []
-    else:
-        regions = []
-    if not isinstance(regions, list):
-        regions = []
-    return True, [r for r in regions if isinstance(r, dict)]
+    regions = read_page_regions(jp)
+    return regions is not None, regions or []
 
 
 def page_needs_translation(regions: list[dict[str, Any]]) -> bool:
@@ -126,6 +109,21 @@ def expected_render_output_path(
     else:
         out_dir = img.parent / "manga_translator_work" / "rendered"
     return out_dir / f"{img.stem}.{ext}"
+
+
+def validate_render_paths(image_paths: list[str], output_dir: Optional[str],
+                          output_format: Optional[str]) -> None:
+    if not output_dir:
+        return
+    sources = {Path(path).resolve() for path in image_paths}
+    owners: dict[Path, str] = {}
+    for path in image_paths:
+        target = expected_render_output_path(path, {}, output_dir, False, output_format)
+        if target in sources:
+            raise ValueError(f"Render output would overwrite a source image: {target}")
+        previous = owners.setdefault(target, path)
+        if previous != path:
+            raise ValueError(f"Conflicting render output {target} for {previous} and {path}")
 
 
 def build_batch_payload(

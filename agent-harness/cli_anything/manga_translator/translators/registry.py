@@ -38,6 +38,12 @@ def register_translator(
         _TRANSLATOR_CAPABILITIES[key] = capabilities
 
 
+def supports_concurrent(name: str) -> bool:
+    """Only registered transports that opt in can run on the translation thread."""
+    key = _normalize_name(name)
+    return key in _TRANSLATOR_REGISTRY and get_translator_capabilities(key).supports_concurrent
+
+
 def list_translators() -> list[str]:
     """Return the names of all registered translator backends."""
     return list(_TRANSLATOR_REGISTRY.keys())
@@ -70,6 +76,7 @@ register_translator(
     CdpTranslator,
     capabilities=TranslatorCapabilities(
         name="cdp",
+        supports_concurrent=True,
         supports_continue_chat=True,
         supports_multimodal=True,
         supports_delete_old_chat=True,
@@ -84,6 +91,7 @@ register_translator(
     GemlatchTranslator,
     capabilities=TranslatorCapabilities(
         name="gemlatch",
+        supports_concurrent=True,
         supports_continue_chat=True,
         supports_multimodal=True,
         supports_delete_old_chat=True,
@@ -98,6 +106,7 @@ register_translator(
     ApiTranslator,
     capabilities=TranslatorCapabilities(
         name="api",
+        supports_concurrent=True,
         supports_continue_chat=False,
         supports_multimodal=True,
         supports_delete_old_chat=False,
@@ -136,5 +145,6 @@ __all__ = [
     "get_translator",
     "get_translator_capabilities",
     "list_translators",
+    "supports_concurrent",
     "register_translator",
 ]

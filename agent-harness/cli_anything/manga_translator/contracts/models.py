@@ -80,3 +80,4 @@ class TranslatorCapabilities:
     supports_delete_old_chat: bool = False
     preferred_idle_flush_sec: float = 0.0
     requires_gateway: bool = False
+    supports_concurrent: bool = False

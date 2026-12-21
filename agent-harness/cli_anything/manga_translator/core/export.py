@@ -24,6 +24,7 @@ from cli_anything.manga_translator.pipeline import (
     concurrent_runner as _concurrent_runner,
     orchestrator as _orchestrator,
     qa_audit as _qa_audit,
+    transport as _transport,
 )
 from cli_anything.manga_translator.pipeline.batch_executor import (
     DEFAULT_IDLE_FLUSH_SEC,
@@ -82,7 +83,7 @@ __all__ = [
     "translate_via_gemlatch",
 ]
 
-_SYNC_TARGETS = (_orchestrator, _concurrent_runner, _batch_executor, _qa_audit)
+_SYNC_TARGETS = (_orchestrator, _concurrent_runner, _batch_executor, _qa_audit, _transport)
 _ALIAS_MAP = {
     "_select_image_paths": "select_image_paths",
     "_sync_stage_items_into_project": "sync_stage_items_into_project",
