@@ -53,6 +53,10 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --via cdp --cdp-site ge
 
 # 3. 切换默认翻译通道（config/config.json -> agent_cli）
 manga-translator-cli --json config cli-set via agent     # 或 gemlatch / cdp / api
+manga-translator-cli --json config cli-set engine mtu    # 默认视觉/OCR/修图/渲染引擎
+
+# 3b. 单次运行指定引擎后端（默认遵循 agent_cli.engine）
+manga-translator-cli --json pipeline run "D:\manga\ch01" --engine mtu --via agent --inpaint --preset chinese_png
 
 # 4. 查看与修改全部引擎参数（无需打开桌面端）
 manga-translator-cli config list-params --section detector
@@ -69,6 +73,22 @@ manga-translator-cli --json pipeline run "D:\manga\ch01" --via agent \
 # 6. 本地 0 成本译后 QA 质检
 manga-translator-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" text qa
 ```
+
+## 模块化架构与扩展指南
+
+项目采用严格分层的模块化架构（`agent-harness/cli_anything/manga_translator/`）：
+
+- `contracts/`：核心协议与数据结构（`EngineBackend`、`TranslatorBackend`、`HealthStatus`、`EXPORT_PRESETS` 等）。
+- `infra/`：持久化配置、项目存储、会话撤销/重做、术语表与运行日志等基础设施。
+- `engines/`：视觉/OCR/修图/渲染引擎后端及注册表（`engines/registry.py`，默认注册 `mtu`）。
+- `translators/`：翻译通道后端及注册表（`translators/registry.py`，支持 `agent`、`gemlatch`、`cdp`、`api`、`cmd`、`builtin`）。
+- `pipeline/`：阶段编排、三路并发调度与本地译后 QA，仅通过协议与注册表解耦调用引擎与翻译器。
+- `diagnostics/`、`ui/`、`cli/`：环境体检（`doctor`）、可视化配置编辑器（`config ui`）及拆分后的 Click 命令模块。
+
+### 扩展自定义引擎或翻译器
+
+1. **新增引擎后端（`EngineBackend`）**：在 `engines/<name>/` 中实现 `contracts.protocols.EngineBackend`（`extract`、`inpaint`、`render`、`check_health` 等方法），并在 `engines/registry.py` 中调用 `register_engine("<name>", factory, capabilities=...)` 注册；之后即可通过 `--engine <name>` 或 `config cli-set engine <name>` 使用，并自动出现在 `doctor` 体检与 `config ui` 选项中。
+2. **新增翻译后端（`TranslatorBackend`）**：在 `translators/` 中实现 `contracts.protocols.TranslatorBackend` 并在 `translators/registry.py` 注册，即可无缝接入 `--via <name>` 与三路并发流水线。
 
 ## 打包绿色便携版
 

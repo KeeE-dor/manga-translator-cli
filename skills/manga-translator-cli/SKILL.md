@@ -11,7 +11,7 @@ Standalone agent-native manga translation CLI. It bundles the full vision/OCR/in
 
 ```bash
 # 1. Start concurrent 3-way session (launches detached local GPU daemon, extracts batch 1 immediately while prefetching remaining pages)
-manga-translator-cli --json pipeline run "<dir>" --via agent --batch-pages 5 --inpaint --preset chinese_png
+manga-translator-cli --json pipeline run "<dir>" --engine mtu --via agent --batch-pages 5 --inpaint --preset chinese_png
 # (Equivalent to --self-translate; mutually exclusive with --via gemlatch and GemLatch-only flags)
 
 # 2. Translate source_tsv_file, then submit -> applies translations, enqueues background render, returns next prefetched batch
@@ -88,7 +88,8 @@ manga-translator-cli --json pipeline run "<dir>" --via agent \
 
 Global CLI preferences live in `config/config.json` under `agent_cli` (falling back to `config/config-example.json`):
 - `manga-translator-cli --json config cli-show`
-- `manga-translator-cli --json config cli-set via agent` (or `gemlatch` / `api`)
+- `manga-translator-cli --json config cli-set via agent` (or `gemlatch` / `cdp` / `api`)
+- `manga-translator-cli --json config cli-set engine mtu` (default engine backend for `pipeline run --engine`)
 
 ## Post-Translation QA & Environment Self-Check
 
@@ -124,7 +125,7 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 | `region` | `list`, `set`, `delete` | Inspect/edit individual text regions (undoable via `session undo`) |
 | `style` | `list-presets`, `apply-preset` | Apply saved text style presets |
 | `render` | `presets`, `inpaint`, `run` | Mask-reuse inpainting and offscreen Qt rendering |
-| `pipeline` | `run [INPUTS...] --via agent\|gemlatch\|cdp\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent end-to-end automation |
+| `pipeline` | `run [INPUTS...] [--engine mtu] --via agent\|gemlatch\|cdp\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent end-to-end automation |
 | `doctor` | `doctor [--no-api] [--no-gemlatch]` | Check Python/CUDA, packages, configs, models, API, and GemLatch health |
 
 ## Safety Rules

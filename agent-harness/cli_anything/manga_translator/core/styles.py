@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from cli_anything.manga_translator.core.session import _locked_save_json
-from cli_anything.manga_translator.utils.manga_backend import find_repo_root
+from cli_anything.manga_translator.infra.paths import find_repo_root
 
 _HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 

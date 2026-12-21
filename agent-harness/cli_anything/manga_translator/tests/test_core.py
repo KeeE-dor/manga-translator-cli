@@ -4898,6 +4898,850 @@ def test_cdp_anti_detection_recheck_fixes(tmp_path: Path, monkeypatch) -> None:
     assert e1["regions"][1]["translation"] == "晚安"
 
 
+def test_phase1_contracts_and_infra_layering() -> None:
+    import ast
+
+    from cli_anything.manga_translator.contracts.errors import MangaCliError
+    from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS as contracts_presets
+    from cli_anything.manga_translator.core.agent_daemon import EXPORT_PRESETS as daemon_presets
+    from cli_anything.manga_translator.core.api_translator import ApiTranslateError
+    from cli_anything.manga_translator.core.config_ui import EXPORT_PRESETS as ui_presets
+    from cli_anything.manga_translator.core.export import EXPORT_PRESETS as export_presets
+    from cli_anything.manga_translator.core.gemlatch_translator import GemlatchError
+    from cli_anything.manga_translator.core.glossary import SessionGlossary as core_glossary_cls
+    from cli_anything.manga_translator.core.session import _locked_save_json as session_locked_save
+    from cli_anything.manga_translator.core.web_cdp_translator import WebCdpError
+    from cli_anything.manga_translator.infra.file_lock import _locked_save_json as infra_locked_save
+    from cli_anything.manga_translator.infra.glossary import SessionGlossary as infra_glossary_cls
+    from cli_anything.manga_translator.infra.paths import (
+        deep_merge_dict as infra_deep_merge,
+        find_repo_root as infra_find_repo_root,
+    )
+    from cli_anything.manga_translator.utils.manga_backend import (
+        deep_merge_dict as backend_deep_merge,
+        find_repo_root as backend_find_repo_root,
+    )
+
+    pkg_root = Path(__file__).resolve().parent.parent
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+    forbidden_reverse_leaves = {
+        "export",
+        "manga_backend",
+        "manga_translator_cli",
+    }
+
+    def _collect_top_level_import_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_import_nodes(stmt.body))
+                nodes.extend(_collect_top_level_import_nodes(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_import_nodes(stmt.body))
+                nodes.extend(_collect_top_level_import_nodes(stmt.orelse))
+                nodes.extend(_collect_top_level_import_nodes(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_import_nodes(handler.body))
+        return nodes
+
+    def _extract_imported_modules(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for layer in ("contracts", "infra"):
+        layer_dir = pkg_root / layer
+        assert layer_dir.is_dir(), f"Missing {layer}/ directory"
+        py_files = sorted(layer_dir.glob("*.py"))
+        assert py_files, f"No python files found in {layer}/"
+
+        for py_file in py_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+            # 1. No heavy ML/CV or manga_translator.config imports at module top level
+            for imp_node in _collect_top_level_import_nodes(tree.body):
+                for mod_name in _extract_imported_modules(imp_node):
+                    for bad in forbidden_top_level:
+                        assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                            f"Forbidden top-level import {mod_name!r} in {layer}/{py_file.name}"
+                        )
+
+            # 2. No reverse imports of export / *_translator / manga_backend / manga_translator_cli anywhere
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for mod_name in _extract_imported_modules(node):
+                    segments = [seg for seg in mod_name.split(".") if seg]
+                    for seg in segments:
+                        assert seg not in forbidden_reverse_leaves, (
+                            f"Forbidden reverse import {mod_name!r} in {layer}/{py_file.name}"
+                        )
+                        if seg != "manga_translator":
+                            assert not seg.endswith("_translator"), (
+                                f"Forbidden reverse translator import {mod_name!r} in {layer}/{py_file.name}"
+                            )
+
+    # 3. Unified error hierarchy
+    assert issubclass(GemlatchError, MangaCliError)
+    assert issubclass(WebCdpError, MangaCliError)
+    assert issubclass(ApiTranslateError, MangaCliError)
+
+    # 4. Old & new import paths resolve to identical objects
+    assert export_presets is contracts_presets
+    assert ui_presets is contracts_presets
+    assert daemon_presets is contracts_presets
+    assert backend_find_repo_root is infra_find_repo_root
+    assert backend_deep_merge is infra_deep_merge
+    assert core_glossary_cls is infra_glossary_cls
+    assert session_locked_save is infra_locked_save
+
+
+def test_phase2_translators_registry_and_contracts() -> None:
+    import ast
+    import sys
+
+    from cli_anything.manga_translator.contracts.models import TranslateReply
+    from cli_anything.manga_translator.contracts.protocols import TranslatorBackend
+    from cli_anything.manga_translator.core import api_translator as core_api_mod
+    from cli_anything.manga_translator.core import gemlatch_translator as core_gl_mod
+    from cli_anything.manga_translator.core import web_cdp_translator as core_cdp_mod
+    from cli_anything.manga_translator.translators import (
+        ApiTranslateError,
+        CmdTranslator,
+        GemlatchError,
+        WebCdpError,
+        get_translator,
+        get_translator_capabilities,
+        list_translators,
+    )
+
+    # 1. Registry defaults & capabilities
+    names = list_translators()
+    for expected in ("cdp", "gemlatch", "api", "cmd"):
+        assert expected in names
+        inst = get_translator(expected)
+        assert isinstance(inst, TranslatorBackend)
+
+    assert get_translator("cdp").capabilities().preferred_idle_flush_sec == 8.0
+    assert get_translator_capabilities("cdp").preferred_idle_flush_sec == 8.0
+    assert get_translator_capabilities("agent").name == "agent"
+
+    # Compatibility facades point to identical error classes
+    assert core_api_mod.ApiTranslateError is ApiTranslateError
+    assert core_gl_mod.GemlatchError is GemlatchError
+    assert core_cdp_mod.WebCdpError is WebCdpError
+
+    # 2. CmdTranslator round-trip via sys.executable -c
+    cmd_translator = CmdTranslator(
+        command=[
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.read(); sys.stdout.write('OUT:' + data.strip())",
+        ]
+    )
+    assert cmd_translator.health_check().ok is True
+    reply = cmd_translator.send_batch("0\tおはよう\n")
+    assert isinstance(reply, TranslateReply)
+    assert reply.text == "OUT:0\tおはよう"
+    assert reply.provider == "cmd"
+
+    # 3. translators/ layering: no heavy top-level deps, no export/cli imports, api.py independent of gemlatch_translator
+    pkg_root = Path(__file__).resolve().parent.parent
+    translators_dir = pkg_root / "translators"
+    assert translators_dir.is_dir()
+    py_files = sorted(translators_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        top_level_import_nodes = _collect_top_level_imports(tree.body)
+        for imp_node in top_level_import_nodes:
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+                assert not (
+                    mod_name.endswith(".export")
+                    or ".core.export" in mod_name
+                    or mod_name == "core.export"
+                ), f"Forbidden top-level core.export import {mod_name!r} in {rel}"
+
+        # Phase 3 will switch translators/agent/translator.py lazy core.export calls to EngineSession.
+        allow_lazy_export = rel == "translators/agent/translator.py"
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                if not allow_lazy_export:
+                    assert not (
+                        mod_name.endswith(".export")
+                        or ".core.export" in mod_name
+                        or mod_name == "core.export"
+                    ), f"Forbidden core.export import {mod_name!r} in {rel}"
+                if py_file.name == "api.py":
+                    assert "gemlatch_translator" not in segments, (
+                        f"Forbidden gemlatch_translator import {mod_name!r} in {rel}"
+                    )
+
+
+def test_phase2_agent_translator_and_daemon_compat() -> None:
+    from cli_anything.manga_translator.core import agent_daemon as core_daemon_mod
+    from cli_anything.manga_translator.core import agent_translator as core_agent_mod
+    from cli_anything.manga_translator.translators import agent as agent_pkg
+    from cli_anything.manga_translator.translators.agent import daemon as agent_daemon_mod
+    from cli_anything.manga_translator.translators.agent import translator as agent_translator_mod
+
+    # Module-level compatibility facades alias the migrated implementation modules
+    assert core_daemon_mod is agent_daemon_mod
+    assert core_agent_mod is agent_translator_mod
+
+    # Public symbols match across translators.agent, submodules, and core facades
+    for sym in (
+        "AGENT_SESSION_FILENAME",
+        "AGENT_BATCHES_DIRNAME",
+        "MIN_CACHE_TEXT_LEN",
+        "get_agent_session_path",
+        "start_agent_session",
+        "get_current_agent_batch",
+        "get_agent_status",
+        "submit_agent_batch",
+        "abort_agent_session",
+    ):
+        assert getattr(agent_pkg, sym) is getattr(agent_translator_mod, sym)
+        assert getattr(core_agent_mod, sym) is getattr(agent_translator_mod, sym)
+
+    for sym in (
+        "AGENT_DAEMON_FILENAME",
+        "AgentGpuDaemonServer",
+        "AgentDaemonClient",
+        "get_agent_daemon_path",
+        "in_done",
+        "connect_daemon",
+        "stop_daemon",
+        "start_daemon",
+        "main",
+    ):
+        assert getattr(agent_pkg, sym) is getattr(agent_daemon_mod, sym)
+        assert getattr(core_daemon_mod, sym) is getattr(agent_daemon_mod, sym)
+
+
+def test_phase3a_engines_mtu_and_registry(tmp_path: Path) -> None:
+    import ast
+
+    from cli_anything.manga_translator.contracts.protocols import EngineBackend, EngineSession
+    from cli_anything.manga_translator.core import manifest as core_manifest_mod
+    from cli_anything.manga_translator.engines import (
+        MtuEngine,
+        MtuSession,
+        get_engine,
+        get_engine_capabilities,
+        list_engines,
+    )
+    from cli_anything.manga_translator.engines.mtu import reading_order as mtu_reading_order
+    from cli_anything.manga_translator.engines.mtu import worker_client as mtu_worker_client
+    from cli_anything.manga_translator.utils import manga_backend as backend_facade
+
+    # 1. Registry defaults & MTU contract
+    assert "mtu" in list_engines()
+    engine = get_engine("mtu")
+    assert isinstance(engine, MtuEngine)
+    assert isinstance(engine, EngineBackend)
+    assert engine.name == "mtu"
+
+    caps = engine.capabilities()
+    assert caps.supports_concurrent_pages is True
+    assert caps.supports_inpaint_stage is True
+    assert caps.supports_builtin_translate is True
+    assert caps.supports_external_edit is True
+    assert caps.supports_openai_bridge is False
+    assert caps.output_formats == ("png", "jpg", "webp", "psd")
+    assert get_engine_capabilities("mtu") == caps
+
+    session = engine.open_session()
+    assert isinstance(session, MtuSession)
+    assert isinstance(session, EngineSession)
+
+    # Compatibility facades point to migrated implementations
+    assert backend_facade.PersistentBackendWorker is mtu_worker_client.PersistentBackendWorker
+    assert backend_facade.run_backend_stage is mtu_worker_client.run_backend_stage
+    assert core_manifest_mod.detect_manga_panels is mtu_reading_order.detect_manga_panels
+    assert core_manifest_mod.order_regions_for_reading is mtu_reading_order.order_regions_for_reading
+
+    # read_page_blocks returns neutral TextBlock list
+    ch_dir = tmp_path / "mtu_blocks"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(
+        p0,
+        [{"text": "おはよう", "translation": "早安", "lines": [[[10, 20], [50, 20], [50, 40], [10, 40]]]}],
+    )
+    blocks = session.read_page_blocks(str(p0))
+    assert len(blocks) == 1
+    assert blocks[0].text == "おはよう"
+    assert blocks[0].translation == "早安"
+    assert blocks[0].xyxy == (10.0, 20.0, 50.0, 40.0)
+
+    # 2. worker_runtime.py exists, parses cleanly, and has no heavy top-level deps
+    pkg_root = Path(__file__).resolve().parent.parent
+    runtime_file = pkg_root / "engines" / "mtu" / "worker_runtime.py"
+    assert runtime_file.is_file()
+    ast.parse(runtime_file.read_text(encoding="utf-8"), filename=str(runtime_file))
+
+    # 3. engines/ layering & lightweight CLI import checks
+    engines_dir = pkg_root / "engines"
+    py_files = sorted(engines_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for imp_node in _collect_top_level_imports(tree.body):
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "translators" not in segments, (
+                    f"Forbidden translators import {mod_name!r} in {rel}"
+                )
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                assert not (
+                    mod_name.endswith(".export")
+                    or ".core.export" in mod_name
+                    or mod_name == "core.export"
+                ), f"Forbidden core.export import {mod_name!r} in {rel}"
+                for seg in segments:
+                    if seg != "manga_translator":
+                        assert not seg.endswith("_translator"), (
+                            f"Forbidden *_translator import {mod_name!r} in {rel}"
+                        )
+
+
+def test_phase3b_pipeline_pluggable_mock_engine_and_cdp_flush(tmp_path: Path) -> None:
+    import ast
+    import sys
+
+    import pytest
+
+    from cli_anything.manga_translator.contracts.models import (
+        EngineCapabilities,
+        HealthStatus,
+        TextBlock,
+    )
+    from cli_anything.manga_translator.contracts.protocols import EngineBackend, EngineSession
+    from cli_anything.manga_translator.engines import registry as engine_registry
+    from cli_anything.manga_translator.pipeline import (
+        resolve_idle_flush_sec,
+        run_pipeline,
+    )
+
+    # 1. Idle flush timeout resolution from translator capabilities
+    assert resolve_idle_flush_sec("cdp") == 8.0
+    assert resolve_idle_flush_sec("gemlatch") == 1.5
+    assert resolve_idle_flush_sec("api") == 1.5
+    assert resolve_idle_flush_sec("cdp", override=3.25) == 3.25
+
+    # 2. Pluggable custom EngineBackend + EngineSession E2E (zero MTU JSON/worker usage)
+    ch_dir = tmp_path / "custom_engine_book"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    proj = {
+        "name": "custom_engine_book",
+        "pages": [{"image_path": str(p0)}],
+    }
+
+    state: dict[str, Any] = {
+        "extracted": [],
+        "inpainted": [],
+        "rendered": [],
+        "blocks": {},
+        "applied_patch": None,
+    }
+
+    class _MockCustomSession:
+        def __enter__(self) -> "_MockCustomSession":
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            self.close()
+            return False
+
+        def close(self) -> None:
+            pass
+
+        def extract_page(
+            self,
+            image_path: str,
+            *,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (overwrite, config_overrides)
+            state["extracted"].append(image_path)
+            state["blocks"][image_path] = [
+                TextBlock(text="こんにちは"),
+                TextBlock(text="さようなら"),
+            ]
+            return {"ok": True, "image_path": image_path, "regions_count": 2}
+
+        def read_page_blocks(self, image_path: str) -> list[TextBlock]:
+            return state["blocks"].get(image_path, [])
+
+        def apply_translations(self, project: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+            _ = project
+            state["applied_patch"] = patch
+            page_map = (patch.get("pages") or {}).get(0) or {}
+            blocks = state["blocks"].get(str(p0), [])
+            updated = 0
+            for rid, item in page_map.items():
+                if 0 <= int(rid) < len(blocks):
+                    tr = item.get("translation", "") if isinstance(item, dict) else str(item)
+                    blocks[int(rid)].translation = tr
+                    updated += 1
+            return {"ok": True, "updated_regions": updated}
+
+        def inpaint_page(
+            self,
+            image_path: str,
+            *,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (overwrite, config_overrides)
+            state["inpainted"].append(image_path)
+            return {"ok": True, "image_path": image_path}
+
+        def render_page(
+            self,
+            image_path: str,
+            *,
+            output_dir: Optional[str] = None,
+            save_to_chinese_dir: bool = True,
+            output_format: Optional[str] = None,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (output_dir, save_to_chinese_dir, output_format, overwrite, config_overrides)
+            state["rendered"].append(image_path)
+            return {"ok": True, "image_path": image_path, "output_path": str(ch_dir / "Chinese" / "1.png")}
+
+    class _MockCustomEngine:
+        name: str = "mock_custom_e2e"
+        CAPABILITIES = EngineCapabilities(
+            name="mock_custom_e2e",
+            supports_extract=True,
+            supports_inpaint=True,
+            supports_render=True,
+            supports_persistent_session=True,
+        )
+
+        def capabilities(self) -> EngineCapabilities:
+            return self.CAPABILITIES
+
+        def health_check(self) -> HealthStatus:
+            return HealthStatus(ok=True, backend=self.name, detail="mock ready")
+
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            _ = kwargs
+            return {"ok": True, "stage": stage, "processed": len(image_paths), "items": []}
+
+        def open_session(
+            self,
+            *,
+            config_overrides: Optional[dict[str, Any]] = None,
+            timeout_sec: int = 3600,
+        ) -> _MockCustomSession:
+            _ = (config_overrides, timeout_sec)
+            return _MockCustomSession()
+
+    translator_py = tmp_path / "mock_cmd_translate.py"
+    translator_py.write_text(
+        "import sys\n"
+        "lines = sys.stdin.read().splitlines()\n"
+        "out = []\n"
+        "mapping = {'こんにちは': '你好世界', 'さようなら': '再见'}\n"
+        "for line in lines:\n"
+        "    if line.startswith('#'):\n"
+        "        out.append(line)\n"
+        "    elif '\\t' in line:\n"
+        "        rid, text = line.split('\\t', 1)\n"
+        "        out.append(f'{rid}\\t{mapping.get(text, text)}')\n"
+        "sys.stdout.write('\\n'.join(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{sys.executable}" "{translator_py}"'
+
+    engine_registry.register_engine(
+        "mock_custom_e2e",
+        _MockCustomEngine,
+        capabilities=_MockCustomEngine.CAPABILITIES,
+    )
+    try:
+        inst = engine_registry.get_engine("mock_custom_e2e")
+        assert isinstance(inst, EngineBackend)
+        assert isinstance(inst.open_session(), EngineSession)
+
+        res = run_pipeline(
+            proj,
+            engine="mock_custom_e2e",
+            via="cmd",
+            translate_cmd=cmd,
+            inpaint=True,
+            no_render=False,
+        )
+        assert res["ok"] is True
+        assert res["engine"] == "mock_custom_e2e"
+        assert state["extracted"] == [str(p0)]
+        assert state["inpainted"] == [str(p0)]
+        assert state["rendered"] == [str(p0)]
+        blocks = state["blocks"][str(p0)]
+        assert [b.translation for b in blocks] == ["你好世界", "再见"]
+        # Confirm zero MTU work files were created
+        assert not (ch_dir / "manga_translator_work").exists()
+
+        # Unknown engine name raises clear ValueError
+        with pytest.raises(ValueError, match="Unknown engine backend"):
+            run_pipeline(proj, engine="nonexistent_engine_xyz", via="cmd", no_render=True)
+    finally:
+        engine_registry._ENGINE_REGISTRY.pop("mock_custom_e2e", None)
+        engine_registry._ENGINE_CAPABILITIES.pop("mock_custom_e2e", None)
+
+    # 3. pipeline/ layering & lightweight CLI import checks
+    pkg_root = Path(__file__).resolve().parent.parent
+    pipeline_dir = pkg_root / "pipeline"
+    assert pipeline_dir.is_dir()
+    py_files = sorted(pipeline_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for imp_node in _collect_top_level_imports(tree.body):
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                assert "engines.mtu" not in mod_name and not (
+                    len(segments) >= 2 and any(
+                        segments[i] == "engines" and segments[i + 1] == "mtu"
+                        for i in range(len(segments) - 1)
+                    )
+                ), f"Forbidden engines.mtu import {mod_name!r} in {rel}"
+
+
+def test_phase4_architecture_boundaries_ast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 4 verification: global AST layering boundaries, PEP 420 namespace, --engine CLI, doctor & config UI."""
+    import ast
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.manga_translator_cli import cli
+    from cli_anything.manga_translator.diagnostics import doctor as diag_doctor
+    from cli_anything.manga_translator.ui import config_ui as ui_config
+    from cli_anything.manga_translator.engines import registry as engine_registry
+
+    pkg_root = Path(__file__).resolve().parent.parent
+
+    # 1. PEP 420 namespace package check: agent-harness/cli_anything/__init__.py MUST NOT exist
+    assert not (pkg_root.parent / "__init__.py").exists(), (
+        "PEP 420 namespace violation: cli_anything/__init__.py must not exist"
+    )
+
+    layered_pkgs = [
+        "contracts",
+        "infra",
+        "engines",
+        "translators",
+        "pipeline",
+        "diagnostics",
+        "ui",
+        "cli",
+    ]
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    def _has_pkg_segment(mod_name: str, pkg_name: str) -> bool:
+        parts = [p for p in mod_name.split(".") if p]
+        return pkg_name in parts
+
+    for layer in layered_pkgs:
+        layer_dir = pkg_root / layer
+        assert layer_dir.is_dir(), f"Missing expected package directory: {layer}"
+        py_files = sorted(layer_dir.rglob("*.py"))
+        assert py_files, f"No Python files found in {layer}/"
+
+        for py_file in py_files:
+            rel = py_file.relative_to(pkg_root).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+            # Top-level heavy/ML import ban across all 8 layered packages
+            for imp_node in _collect_top_level_imports(tree.body):
+                for mod_name in _extract_mods(imp_node):
+                    for bad in forbidden_top_level:
+                        assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                            f"Forbidden top-level import {mod_name!r} in {rel}"
+                        )
+
+            # Layer dependency checks across all imports in the file
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for mod_name in _extract_mods(node):
+                    segments = [seg for seg in mod_name.split(".") if seg]
+
+                    if layer in {"contracts", "infra"}:
+                        for upper in ("engines", "translators", "pipeline", "ui", "diagnostics", "cli"):
+                            assert not _has_pkg_segment(mod_name, upper), (
+                                f"Layer violation: {rel} must not import {upper!r} ({mod_name!r})"
+                            )
+
+                    if layer == "engines":
+                        assert not _has_pkg_segment(mod_name, "translators"), (
+                            f"Layer violation: {rel} must not import 'translators' ({mod_name!r})"
+                        )
+
+                    if layer == "translators":
+                        assert not _has_pkg_segment(mod_name, "engines"), (
+                            f"Layer violation: {rel} must not import 'engines' ({mod_name!r})"
+                        )
+
+                    if layer == "pipeline":
+                        assert "manga_translator_cli" not in segments, (
+                            f"Layer violation: {rel} must not import manga_translator_cli ({mod_name!r})"
+                        )
+                        assert not _has_pkg_segment(mod_name, "cli"), (
+                            f"Layer violation: {rel} must not import 'cli' ({mod_name!r})"
+                        )
+                        assert "engines.mtu" not in mod_name and not (
+                            len(segments) >= 2 and any(
+                                segments[i] == "engines" and segments[i + 1] == "mtu"
+                                for i in range(len(segments) - 1)
+                            )
+                        ), f"Layer violation: {rel} must not directly import engines.mtu ({mod_name!r})"
+
+    # 2. CLI pipeline run --help exposes --engine
+    runner = CliRunner()
+    res = runner.invoke(cli, ["pipeline", "run", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--engine" in res.output
+
+    # 3. Diagnostics doctor includes engine health check
+    engine_check = diag_doctor._check_engine(tmp_path, {"engine": "mtu"})
+    assert engine_check["name"] == "engine"
+    assert engine_check["status"] == "ok"
+    assert engine_check["details"]["engine"] == "mtu"
+    assert "mtu" in engine_check["details"]["available_engines"]
+
+    # 4. Config UI schema dynamically includes agent_cli.engine choices from engines.registry
+    schema = ui_config.build_config_ui_schema()
+    engine_field = next(p for p in schema["params"] if p["name"] == "agent_cli.engine")
+    assert engine_field["choices"] == engine_registry.list_engines()
+    assert "mtu" in engine_field["choices"]
+
+
+
+
+
+
 
 
 

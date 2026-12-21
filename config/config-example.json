@@ -139,6 +139,7 @@
   "mask_dilation_offset": 20,
   "use_custom_api_params": false,
   "agent_cli": {
+    "engine": "mtu",
     "via": "agent",
     "concurrent": true,
     "prompt_file": null,
