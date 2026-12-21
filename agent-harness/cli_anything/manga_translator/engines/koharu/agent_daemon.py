@@ -724,16 +724,26 @@ def spawn_koharu_agent_daemon(config_payload: dict[str, Any], work_dir: Path) ->
         "close_fds": True,
     }
     if sys.platform == "win32":
-        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        kwargs["creationflags"] = create_no_window | create_new_group
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        base_flags = detached | create_no_window | create_new_group
+        kwargs["creationflags"] = base_flags | breakaway
     else:
         kwargs["start_new_session"] = True
 
     with log_file.open("ab") as fh:
         kwargs["stdout"] = fh
         kwargs["stderr"] = fh
-        proc = subprocess.Popen(cmd, **kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except OSError:
+            if sys.platform == "win32":
+                kwargs["creationflags"] = base_flags
+                proc = subprocess.Popen(cmd, **kwargs)
+            else:
+                raise
     return int(proc.pid)
 
 
