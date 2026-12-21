@@ -215,3 +215,25 @@ def test_cdp_auto_route_is_per_job_and_ignores_login_pages(monkeypatch):
     monkeypatch.setattr(protocol, "_open_background_tab", lambda endpoint, url, timeout: tab(url))
     assert route.select(endpoint, "auto")[0] == "gemini"
     assert protocol.CdpRoute().select(endpoint, "auto")[0] == "chatgpt"
+
+
+def test_external_cdp_batches_and_retries_missing_only(monkeypatch):
+    from types import SimpleNamespace
+    from cli_anything.manga_translator.pipeline import external_cdp as ext
+
+    monkeypatch.setattr(ext, "load_prompt_instructions", lambda _: "")
+    monkeypatch.setattr(ext, "_build_task_prompt", lambda batch, **kw: batch["pages"])
+    calls = []
+
+    def send(group, **kwargs):
+        calls.append(list(group))
+        text = "\n".join(f"#P{p}\n0\ttranslation" for p in group if len(group) == 1 or p != 4)
+        return TranslateReply(text=text + "\n#P99\n1\twrong")
+
+    patch, stats = ext.translate_pages(
+        SimpleNamespace(send_batch=send), {i: [(0, "source")] for i in range(2, 8)},
+        batch_pages=5, max_retries=1, target_lang="CHS", prompt_file=None, timeout=30,
+    )
+    assert calls == [[2, 3, 4, 5, 6], [4], [7]]
+    assert set(patch["pages"]) == set(range(2, 8))
+    assert stats["requests"] == 3

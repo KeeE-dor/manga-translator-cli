@@ -72,7 +72,7 @@ def pipeline() -> None:
 @click.option("--ui-mode", default=None)
 @click.option("--gemlatch-bin", default=None)
 @click.option("--max-retries", type=int, default=3, show_default=True)
-@click.option("--batch-pages", type=int, default=5, show_default=True, help="Number of pages per GemLatch batch (auto-falls back to 1 page at a time on failure/refusal).")
+@click.option("--batch-pages", type=int, default=5, show_default=True, help="Maximum pages per batch. Koharu CDP external mode groups extracted pages before sending.")
 @click.option("--skip-on-refusal/--no-skip-on-refusal", default=True, show_default=True)
 @click.option("--prompt-refresh-every", type=int, default=30, show_default=True, help="Re-send guidelines/prompt every N batches (0 = first batch only).")
 @click.option("--semantic-linebreak/--no-semantic-linebreak", default=None, help="Include [BR] semantic line-break rules (defaults to config.json).")
@@ -283,6 +283,7 @@ def pipeline_run(
                 ("max_retries", "--max-retries"),
             )
             if _from_cli(param_name)
+            and not (effective_via == "cdp" and koharu_mode == "external" and param_name in {"batch_pages", "max_retries"})
         ]
         if _ignored_koharu_opts:
             click.echo(

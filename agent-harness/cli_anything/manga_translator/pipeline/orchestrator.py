@@ -176,6 +176,8 @@ def _run_generic_engine_pipeline(
     project: dict[str, Any],
     *,
     engine_backend: EngineBackend,
+    batch_pages: int = 5,
+    max_retries: int = 3,
     mode: str,
     target_lang: str,
     prompt_file: Optional[str],
@@ -419,7 +421,15 @@ def _run_generic_engine_pipeline(
             return summary
 
         patch: dict[str, Any] = {"dedup": {}, "pages": {}}
-        if tsv_text.strip():
+        if tsv_text.strip() and mode == "cdp":
+            from .external_cdp import translate_pages
+
+            translator = get_translator("cdp", cdp_port=cdp_port, cdp_url=cdp_url, cdp_site=cdp_site)
+            patch, summary["stages"]["translate_cdp"] = translate_pages(
+                translator, page_rows, batch_pages=batch_pages, max_retries=max_retries,
+                target_lang=target_lang, prompt_file=prompt_file, timeout=int(gemlatch_timeout_sec or 240),
+            )
+        elif tsv_text.strip():
             if mode == "cmd":
                 translator = get_translator("cmd", command=translate_cmd, shell=True)
                 reply = translator.send_batch(tsv_text, timeout_sec=timeout_sec)
@@ -438,16 +448,7 @@ def _run_generic_engine_pipeline(
                     is_retry=False,
                     include_guidelines=True,
                 )
-                if mode == "cdp":
-                    translator = get_translator(
-                        "cdp",
-                        cdp_port=cdp_port,
-                        cdp_url=cdp_url,
-                        cdp_site=cdp_site,
-                    )
-                    reply = translator.send_batch(prompt_text, timeout_sec=int(gemlatch_timeout_sec or 240))
-                    stage_key = "translate_cdp"
-                elif mode == "gemlatch":
+                if mode == "gemlatch":
                     translator = get_translator(
                         "gemlatch",
                         port=port,
@@ -653,6 +654,8 @@ def run_pipeline(
         return _run_generic_engine_pipeline(
             effective_project,
             engine_backend=engine_backend,
+            batch_pages=batch_pages,
+            max_retries=max_retries,
             koharu_mode=koharu_mode,
             koharu_bridge_port=koharu_bridge_port,
             koharu_bin=koharu_bin,
