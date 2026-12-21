@@ -529,6 +529,42 @@ def _check_active_config_deps(root: Optional[Path], cli_cfg: dict[str, Any]) -> 
     )
 
 
+def _check_cdp(cli_cfg: dict[str, Any]) -> dict[str, Any]:
+    from cli_anything.manga_translator.core.web_cdp_translator import check_cdp_health
+
+    try:
+        cdp_port = int(cli_cfg.get("cdp_port") or 9333)
+    except (TypeError, ValueError):
+        cdp_port = 9333
+    cdp_url = cli_cfg.get("cdp_url")
+    health = check_cdp_health(cdp_port=cdp_port, cdp_url=cdp_url)
+    if health.get("ok"):
+        sites = health.get("detected_sites") or []
+        site_text = ", ".join(sites) if sites else "none detected"
+        return _make_check(
+            "cdp",
+            "ok",
+            f"CDP reachable ({health.get('url')}, sites={site_text})",
+            details=health,
+        )
+    err_code = str(health.get("error") or "cdp_unreachable")
+    if err_code == "cdp_remote_forbidden":
+        return _make_check(
+            "cdp",
+            "warn",
+            f"CDP endpoint forbidden ({health.get('url')}): {health.get('detail') or err_code}",
+            details=health,
+            fix_hint="Use a loopback CDP URL or set MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1 to allow remote CDP.",
+        )
+    return _make_check(
+        "cdp",
+        "warn",
+        f"CDP endpoint not reachable ({health.get('url')}) - optional unless using --via cdp",
+        details=health,
+        fix_hint=f"Launch Chromium with --remote-debugging-port={cdp_port} if you want to use --via cdp.",
+    )
+
+
 def run_doctor(
     *,
     repo_root: Optional[Path] = None,
@@ -546,10 +582,13 @@ def run_doctor(
     checks.append(cfg_check)
     checks.append(_check_active_config_deps(resolved_root, cli_cfg))
     checks.append(_check_models(resolved_root))
+    effective_via = str(cli_cfg.get("via") or "agent").strip().lower()
     if check_api:
         checks.append(_check_api(resolved_root))
-    if check_gemlatch:
+    if check_gemlatch and effective_via != "cdp":
         checks.append(_check_gemlatch(cli_cfg))
+    if effective_via == "cdp" or check_gemlatch:
+        checks.append(_check_cdp(cli_cfg))
 
     ok_count = sum(1 for c in checks if c["status"] == "ok")
     warn_count = sum(1 for c in checks if c["status"] == "warn")

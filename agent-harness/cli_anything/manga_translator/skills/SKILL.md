@@ -39,6 +39,21 @@ manga-translator-cli --json pipeline run "<dir>" --via gemlatch --inpaint --pres
 manga-translator-cli --json pipeline run "<dir>" --via gemlatch --inpaint --no-render
 ```
 
+## Direct Browser CDP Mode (`--via cdp`, No Gateway Needed)
+
+```bash
+# Check local Chromium/Edge CDP readiness and detected web AI tabs
+manga-translator-cli --json translate check-cdp --cdp-port 9333 --cdp-site auto
+
+# Full pipeline via direct CDP (supported --cdp-site: auto|gemini|chatgpt|claude|aistudio|deepseek|qwen)
+manga-translator-cli --json pipeline run "<dir>" --via cdp --cdp-site gemini --inpaint --preset chinese_png
+
+# Optional: override endpoint URL (non-loopback endpoints are forbidden unless MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1)
+manga-translator-cli --json pipeline run "<dir>" --via cdp --cdp-url http://127.0.0.1:9333 --cdp-site auto --inpaint --preset chinese_png
+```
+
+Custom site selector overrides can be placed in `config/cdp_selectors.json` (see `config/cdp_selectors.example.json`). Use `MANGA_TRANSLATOR_CDP_COOLDOWN` to control inter-request differential cooldown seconds (default `3-8`; set `0` to disable, or a custom range such as `"5-10"`).
+
 ## Direct API Mode (`--via api`)
 
 ```bash
@@ -90,10 +105,11 @@ manga-translator-cli --json doctor --no-gemlatch
 Always pass `--json` for machine-readable single-line JSON output. On failure, the CLI emits `{"ok":false,"error":"...","message":"...","exit_code":...}`:
 
 - `10` (`gateway_unreachable`): Local GemLatch gateway is not running or delegate is disabled. **Stop immediately — never silently fall back.**
-- `4` (`needs_human`): Login, CAPTCHA, or manual browser verification required.
-- `12` (`cdp_unavailable`): Browser CDP port (default `9333`) is unreachable.
-- `15` (`rate_limited`): Upstream web model rate limit triggered.
-- `13` (`gate_mismatch`): GemLatch gate check mismatch.
+- `4` (`needs_human` / `cdp_captcha_required`): Login, CAPTCHA, or manual browser verification required.
+- `5` (`cdp_timeout` / `cdp_no_response` / `cdp_incomplete`): Browser CDP request timed out, returned no response, or produced an incomplete response.
+- `12` (`cdp_unavailable` / `cdp_unreachable` / `cdp_connection_error` / `cdp_remote_forbidden` / `cdp_input_not_ready` / `cdp_login_required` / `cdp_tab_open_failed` / `cdp_focus_failed` / `cdp_protocol_error` / `cdp_missing_dependency` / `cdp_missing_ws_url`): Browser CDP endpoint (default port `9333`), tab, login state, dependency, or protocol error.
+- `15` (`rate_limited` / `cdp_rate_limited`): Upstream web model rate limit triggered.
+- `13` (`gate_mismatch` / `invalid_cdp_site`): GemLatch gate check mismatch or unsupported `--cdp-site` value.
 
 ## Command Groups Cheat Sheet
 
@@ -104,11 +120,11 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 | `extract` | `run [INPUTS...] [ENGINE FLAGS] [--set KEY=VALUE]` | Run detection, OCR, and mask extraction |
 | `text` | `export`, `apply`, `qa` | Panel-aware Compact TSV export/apply and zero-cost local QA |
 | `glossary` | `list`, `show <name>`, `delete <name>` | Manage standalone glossary YAML files under `dict/glossaries/` |
-| `translate` | `check-gemlatch`, `check-api`, `gemlatch`, `api`, `agent-submit`, `agent-status`, `agent-next`, `agent-abort` | GemLatch, API, or Agent self-translation |
+| `translate` | `check-gemlatch`, `check-cdp`, `check-api`, `gemlatch`, `api`, `agent-submit`, `agent-status`, `agent-next`, `agent-abort` | GemLatch, direct CDP, API, or Agent self-translation |
 | `region` | `list`, `set`, `delete` | Inspect/edit individual text regions (undoable via `session undo`) |
 | `style` | `list-presets`, `apply-preset` | Apply saved text style presets |
 | `render` | `presets`, `inpaint`, `run` | Mask-reuse inpainting and offscreen Qt rendering |
-| `pipeline` | `run [INPUTS...] --via agent\|gemlatch\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent end-to-end automation |
+| `pipeline` | `run [INPUTS...] --via agent\|gemlatch\|cdp\|api\|cmd\|builtin [ENGINE FLAGS]` | Single-command 3-way concurrent end-to-end automation |
 | `doctor` | `doctor [--no-api] [--no-gemlatch]` | Check Python/CUDA, packages, configs, models, API, and GemLatch health |
 
 ## Safety Rules

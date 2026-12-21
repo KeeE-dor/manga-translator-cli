@@ -1,0 +1,65 @@
+{
+  "gemini": {
+    "url_patterns": ["gemini.google.com"],
+    "default_url": "https://gemini.google.com/app",
+    "input_selectors": [
+      "div.ql-editor[contenteditable=\"true\"]",
+      "rich-textarea [contenteditable=\"true\"]",
+      "div[role=\"textbox\"][contenteditable=\"true\"]",
+      "rich-textarea textarea"
+    ],
+    "send_selectors": [
+      "button[aria-label*=\"Send\"]",
+      "button[aria-label*=\"发送\"]",
+      "button[data-test-id=\"send-button\"]",
+      "button.send-button"
+    ],
+    "stop_selectors": [
+      "button[aria-label*=\"Stop\"]",
+      "button[aria-label*=\"停止\"]",
+      "button[data-test-id=\"stop-button\"]",
+      "button.stop-button"
+    ],
+    "response_selectors": [
+      "model-response .markdown",
+      "model-response message-content",
+      "message-content",
+      "model-response"
+    ],
+    "file_input_selectors": [
+      "input[type=\"file\"][name=\"Filedata\"]",
+      "images-files-uploader input[type=\"file\"]",
+      "input[type=\"file\"]"
+    ],
+    "attachment_preview_selectors": [
+      "uploader-file-preview",
+      "[data-test-id*=\"file-preview\"]",
+      ".file-preview-chip"
+    ]
+  },
+  "deepseek": {
+    "url_patterns": ["chat.deepseek.com"],
+    "default_url": "https://chat.deepseek.com/",
+    "input_selectors": [
+      "#chat-input",
+      "textarea",
+      "div[contenteditable=\"true\"]"
+    ],
+    "send_selectors": [
+      "div[role=\"button\"][aria-disabled=\"false\"]",
+      "button[type=\"submit\"]"
+    ],
+    "stop_selectors": [
+      "button[aria-label*=\"Stop\"]",
+      "button[aria-label*=\"停止\"]"
+    ],
+    "response_selectors": [
+      ".ds-markdown",
+      "[class*=\"markdown\"]"
+    ],
+    "file_input_selectors": [
+      "input[type=\"file\"]"
+    ],
+    "attachment_preview_selectors": []
+  }
+}

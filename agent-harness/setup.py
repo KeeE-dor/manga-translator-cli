@@ -13,6 +13,7 @@ setup(
         "prompt-toolkit>=3.0.0",
         "pydantic>=2.0.0",
         "pyyaml>=6.0.0",
+        "websockets>=12.0",
     ],
     package_data={
         "cli_anything.manga_translator": ["skills/*.md"],

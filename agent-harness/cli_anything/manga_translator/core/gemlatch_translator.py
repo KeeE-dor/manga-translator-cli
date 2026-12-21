@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from cli_anything.manga_translator.core.glossary import (
     SessionGlossary,
@@ -950,6 +950,62 @@ def _format_combined_tsv(combined_patch: dict[str, Any]) -> str:
     return format_compact_tsv(dedup_texts, page_entries)
 
 
+def _extract_reply_meta(rep: Any) -> dict[str, Any]:
+    """Extract normalized telemetry/warning metadata from a translation reply dict."""
+    if not isinstance(rep, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in (
+        "provider",
+        "model",
+        "slot",
+        "usage",
+        "slot_attempts",
+        "delete_old_chat_ok",
+        "attachment_verified",
+        "prompt_truncated",
+        "prompt_expected_len",
+        "prompt_inserted_len",
+    ):
+        if k in rep and rep[k] is not None:
+            out[k] = rep[k]
+    return out
+
+
+def _warn_cdp_reply_meta(log_path: Optional[Path], rep: Any, *, context: str = "") -> None:
+    """Log ``cdp_warning`` and print a concise stderr notice for CDP integrity issues."""
+    if not isinstance(rep, dict):
+        return
+    truncated = rep.get("prompt_truncated") is True
+    attach_failed = rep.get("attachment_verified") is False
+    if not (truncated or attach_failed):
+        return
+    reasons: list[str] = []
+    if truncated:
+        exp_len = rep.get("prompt_expected_len")
+        ins_len = rep.get("prompt_inserted_len")
+        if exp_len is not None and ins_len is not None:
+            reasons.append(f"prompt_truncated ({ins_len}/{exp_len} chars)")
+        else:
+            reasons.append("prompt_truncated")
+    if attach_failed:
+        reasons.append("attachment_verified=false")
+    detail = ", ".join(reasons)
+    prefix = f"[{context}] " if context else ""
+    print(f"{prefix}CDP warning: {detail}", file=sys.stderr)
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "cdp_warning",
+            "context": context,
+            "prompt_truncated": truncated,
+            "prompt_expected_len": rep.get("prompt_expected_len"),
+            "prompt_inserted_len": rep.get("prompt_inserted_len"),
+            "attachment_verified": rep.get("attachment_verified"),
+        },
+    )
+
+
 def translate_via_gemlatch(
     project: dict[str, Any],
     manifest_data: dict[str, Any],
@@ -979,22 +1035,28 @@ def translate_via_gemlatch(
     save_glossary: bool = False,
     save_glossary_name: Optional[str] = None,
     context_size: Optional[int] = None,
+    invoke_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    skip_gateway_check: bool = False,
 ) -> dict[str, Any]:
     """Translate a Compact TSV manifest end-to-end via GemLatch with missing-line retries.
 
     Never falls back silently if the gateway is unreachable or returns a non-zero exit code.
     """
-    health = check_gemlatch_health(port=port)
-    if not health.get("ok"):
-        raise GemlatchError(
-            f"GemLatch gateway unavailable at http://127.0.0.1:{port}/health "
-            f"({health.get('error')}: {health.get('detail', '')}).",
-            exit_code=10,
-            error="gateway_unreachable",
-            details=health,
-        )
+    if not (skip_gateway_check and invoke_fn is not None):
+        health = check_gemlatch_health(port=port)
+        if not health.get("ok"):
+            raise GemlatchError(
+                f"GemLatch gateway unavailable at http://127.0.0.1:{port}/health "
+                f"({health.get('error')}: {health.get('detail', '')}).",
+                exit_code=10,
+                error="gateway_unreachable",
+                details=health,
+            )
 
-    binary = find_gemlatch_binary(gemlatch_bin)
+        binary = find_gemlatch_binary(gemlatch_bin)
+    else:
+        binary = ""
+    caller = invoke_fn or _invoke_gemlatch
     resolved_prompt = resolve_default_prompt_file(prompt_file, repo_root=repo_root)
     prompt_instructions = load_prompt_instructions(prompt_file, repo_root=repo_root)
     cfg_lb_enabled, cfg_lb_prompt = _load_semantic_linebreak_config(repo_root)
@@ -1189,7 +1251,7 @@ def translate_via_gemlatch(
                 )
                 call_t0 = time.monotonic()
                 try:
-                    report = _invoke_gemlatch(
+                    report = caller(
                         binary,
                         task_text,
                         port=port,
@@ -1201,6 +1263,7 @@ def translate_via_gemlatch(
                         ui_mode=ui_mode,
                         attach_files=batch_attachments or None,
                     )
+                    _warn_cdp_reply_meta(log_path, report, context=f"batch {batch_idx}")
                     if isinstance(report, dict) and report.get("chat_url"):
                         active_chat_url = str(report["chat_url"])
                 except GemlatchError as exc:
@@ -1261,7 +1324,7 @@ def translate_via_gemlatch(
                     "extracted_tsv": block or "",
                     "translations": build_translation_pairs(batch, batch_patch),
                     "extracted_terms": new_terms_0,
-                    "delete_old_chat_ok": report.get("delete_old_chat_ok") if isinstance(report, dict) else None,
+                    **_extract_reply_meta(report),
                 },
             )
             batch_pages_dict = batch.get("pages") or {}
@@ -1313,7 +1376,7 @@ def translate_via_gemlatch(
                 br_refusal = False
                 br_t0 = time.monotonic()
                 try:
-                    br_report = _invoke_gemlatch(
+                    br_report = caller(
                         binary,
                         br_task,
                         port=port,
@@ -1325,6 +1388,7 @@ def translate_via_gemlatch(
                         ui_mode=ui_mode,
                         delete_old_chat_url=(active_chat_url if delete_old_chat else None),
                     )
+                    _warn_cdp_reply_meta(log_path, br_report, context=f"batch {batch_idx} retry")
                     if isinstance(br_report, dict) and br_report.get("chat_url"):
                         active_chat_url = str(br_report["chat_url"])
                 except GemlatchError as exc:
@@ -1383,7 +1447,7 @@ def translate_via_gemlatch(
                         "extracted_tsv": br_block or "",
                         "translations": build_translation_pairs(batch, br_patch),
                         "extracted_terms": br_terms,
-                        "delete_old_chat_ok": br_report.get("delete_old_chat_ok") if isinstance(br_report, dict) else None,
+                        **_extract_reply_meta(br_report),
                     },
                 )
             if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0:
@@ -1464,7 +1528,7 @@ def translate_via_gemlatch(
                             )
                             f_t0 = time.monotonic()
                             try:
-                                f_report = _invoke_gemlatch(
+                                f_report = caller(
                                     binary,
                                     f_task,
                                     port=port,
@@ -1476,6 +1540,7 @@ def translate_via_gemlatch(
                                     ui_mode=ui_mode,
                                     delete_old_chat_url=f_del_url,
                                 )
+                                _warn_cdp_reply_meta(log_path, f_report, context=f"batch {batch_idx} page {fpidx}")
                                 if isinstance(f_report, dict) and f_report.get("chat_url"):
                                     active_chat_url = str(f_report["chat_url"])
                             except GemlatchError as exc:
@@ -1630,7 +1695,7 @@ def translate_via_gemlatch(
                     )
                     r_t0 = time.monotonic()
                     try:
-                        retry_report = _invoke_gemlatch(
+                        retry_report = caller(
                             binary,
                             retry_task,
                             port=port,
@@ -1642,6 +1707,7 @@ def translate_via_gemlatch(
                             ui_mode=ui_mode,
                             delete_old_chat_url=(active_chat_url if delete_old_chat else None),
                         )
+                        _warn_cdp_reply_meta(log_path, retry_report, context=f"batch {batch_idx} retry {retry_round}")
                         if isinstance(retry_report, dict) and retry_report.get("chat_url"):
                             active_chat_url = str(retry_report["chat_url"])
                     except GemlatchError as exc:
