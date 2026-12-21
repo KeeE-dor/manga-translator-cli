@@ -5331,6 +5331,269 @@ def test_phase3a_engines_mtu_and_registry(tmp_path: Path) -> None:
                         )
 
 
+def test_phase3b_pipeline_pluggable_mock_engine_and_cdp_flush(tmp_path: Path) -> None:
+    import ast
+    import sys
+
+    import pytest
+
+    from cli_anything.manga_translator.contracts.models import (
+        EngineCapabilities,
+        HealthStatus,
+        TextBlock,
+    )
+    from cli_anything.manga_translator.contracts.protocols import EngineBackend, EngineSession
+    from cli_anything.manga_translator.engines import registry as engine_registry
+    from cli_anything.manga_translator.pipeline import (
+        resolve_idle_flush_sec,
+        run_pipeline,
+    )
+
+    # 1. Idle flush timeout resolution from translator capabilities
+    assert resolve_idle_flush_sec("cdp") == 8.0
+    assert resolve_idle_flush_sec("gemlatch") == 1.5
+    assert resolve_idle_flush_sec("api") == 1.5
+    assert resolve_idle_flush_sec("cdp", override=3.25) == 3.25
+
+    # 2. Pluggable custom EngineBackend + EngineSession E2E (zero MTU JSON/worker usage)
+    ch_dir = tmp_path / "custom_engine_book"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    proj = {
+        "name": "custom_engine_book",
+        "pages": [{"image_path": str(p0)}],
+    }
+
+    state: dict[str, Any] = {
+        "extracted": [],
+        "inpainted": [],
+        "rendered": [],
+        "blocks": {},
+        "applied_patch": None,
+    }
+
+    class _MockCustomSession:
+        def __enter__(self) -> "_MockCustomSession":
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            self.close()
+            return False
+
+        def close(self) -> None:
+            pass
+
+        def extract_page(
+            self,
+            image_path: str,
+            *,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (overwrite, config_overrides)
+            state["extracted"].append(image_path)
+            state["blocks"][image_path] = [
+                TextBlock(text="こんにちは"),
+                TextBlock(text="さようなら"),
+            ]
+            return {"ok": True, "image_path": image_path, "regions_count": 2}
+
+        def read_page_blocks(self, image_path: str) -> list[TextBlock]:
+            return state["blocks"].get(image_path, [])
+
+        def apply_translations(self, project: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+            _ = project
+            state["applied_patch"] = patch
+            page_map = (patch.get("pages") or {}).get(0) or {}
+            blocks = state["blocks"].get(str(p0), [])
+            updated = 0
+            for rid, item in page_map.items():
+                if 0 <= int(rid) < len(blocks):
+                    tr = item.get("translation", "") if isinstance(item, dict) else str(item)
+                    blocks[int(rid)].translation = tr
+                    updated += 1
+            return {"ok": True, "updated_regions": updated}
+
+        def inpaint_page(
+            self,
+            image_path: str,
+            *,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (overwrite, config_overrides)
+            state["inpainted"].append(image_path)
+            return {"ok": True, "image_path": image_path}
+
+        def render_page(
+            self,
+            image_path: str,
+            *,
+            output_dir: Optional[str] = None,
+            save_to_chinese_dir: bool = True,
+            output_format: Optional[str] = None,
+            overwrite: bool = True,
+            config_overrides: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            _ = (output_dir, save_to_chinese_dir, output_format, overwrite, config_overrides)
+            state["rendered"].append(image_path)
+            return {"ok": True, "image_path": image_path, "output_path": str(ch_dir / "Chinese" / "1.png")}
+
+    class _MockCustomEngine:
+        name: str = "mock_custom_e2e"
+        CAPABILITIES = EngineCapabilities(
+            name="mock_custom_e2e",
+            supports_extract=True,
+            supports_inpaint=True,
+            supports_render=True,
+            supports_persistent_session=True,
+        )
+
+        def capabilities(self) -> EngineCapabilities:
+            return self.CAPABILITIES
+
+        def health_check(self) -> HealthStatus:
+            return HealthStatus(ok=True, backend=self.name, detail="mock ready")
+
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            _ = kwargs
+            return {"ok": True, "stage": stage, "processed": len(image_paths), "items": []}
+
+        def open_session(
+            self,
+            *,
+            config_overrides: Optional[dict[str, Any]] = None,
+            timeout_sec: int = 3600,
+        ) -> _MockCustomSession:
+            _ = (config_overrides, timeout_sec)
+            return _MockCustomSession()
+
+    translator_py = tmp_path / "mock_cmd_translate.py"
+    translator_py.write_text(
+        "import sys\n"
+        "lines = sys.stdin.read().splitlines()\n"
+        "out = []\n"
+        "mapping = {'こんにちは': '你好世界', 'さようなら': '再见'}\n"
+        "for line in lines:\n"
+        "    if line.startswith('#'):\n"
+        "        out.append(line)\n"
+        "    elif '\\t' in line:\n"
+        "        rid, text = line.split('\\t', 1)\n"
+        "        out.append(f'{rid}\\t{mapping.get(text, text)}')\n"
+        "sys.stdout.write('\\n'.join(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{sys.executable}" "{translator_py}"'
+
+    engine_registry.register_engine(
+        "mock_custom_e2e",
+        _MockCustomEngine,
+        capabilities=_MockCustomEngine.CAPABILITIES,
+    )
+    try:
+        inst = engine_registry.get_engine("mock_custom_e2e")
+        assert isinstance(inst, EngineBackend)
+        assert isinstance(inst.open_session(), EngineSession)
+
+        res = run_pipeline(
+            proj,
+            engine="mock_custom_e2e",
+            via="cmd",
+            translate_cmd=cmd,
+            inpaint=True,
+            no_render=False,
+        )
+        assert res["ok"] is True
+        assert res["engine"] == "mock_custom_e2e"
+        assert state["extracted"] == [str(p0)]
+        assert state["inpainted"] == [str(p0)]
+        assert state["rendered"] == [str(p0)]
+        blocks = state["blocks"][str(p0)]
+        assert [b.translation for b in blocks] == ["你好世界", "再见"]
+        # Confirm zero MTU work files were created
+        assert not (ch_dir / "manga_translator_work").exists()
+
+        # Unknown engine name raises clear ValueError
+        with pytest.raises(ValueError, match="Unknown engine backend"):
+            run_pipeline(proj, engine="nonexistent_engine_xyz", via="cmd", no_render=True)
+    finally:
+        engine_registry._ENGINE_REGISTRY.pop("mock_custom_e2e", None)
+        engine_registry._ENGINE_CAPABILITIES.pop("mock_custom_e2e", None)
+
+    # 3. pipeline/ layering & lightweight CLI import checks
+    pkg_root = Path(__file__).resolve().parent.parent
+    pipeline_dir = pkg_root / "pipeline"
+    assert pipeline_dir.is_dir()
+    py_files = sorted(pipeline_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for imp_node in _collect_top_level_imports(tree.body):
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                assert "engines.mtu" not in mod_name and not (
+                    len(segments) >= 2 and any(
+                        segments[i] == "engines" and segments[i + 1] == "mtu"
+                        for i in range(len(segments) - 1)
+                    )
+                ), f"Forbidden engines.mtu import {mod_name!r} in {rel}"
+
+
+
 
 
 

@@ -170,7 +170,7 @@ def _find_next_untranslated_batch(
             except Exception:
                 missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
                 if missing_extract:
-                    from cli_anything.manga_translator.core.export import run_extract
+                    from cli_anything.manga_translator.pipeline.orchestrator import run_extract
 
                     run_extract(
                         project,
@@ -181,7 +181,7 @@ def _find_next_untranslated_batch(
         else:
             missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
             if missing_extract:
-                from cli_anything.manga_translator.core.export import run_extract
+                from cli_anything.manga_translator.pipeline.orchestrator import run_extract
 
                 run_extract(
                     project,
@@ -492,7 +492,7 @@ def start_agent_session(
     daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Extract missing pages, initialize a stateful Agent self-translation session, and emit batch 1."""
-    from cli_anything.manga_translator.core.export import render, run_extract, run_inpaint
+    from cli_anything.manga_translator.pipeline.orchestrator import render, run_extract, run_inpaint
 
     pages = project.get("pages") or []
     selected_indices = parse_pages_spec(pages_spec, len(pages)) if pages_spec else list(range(len(pages)))
@@ -796,7 +796,7 @@ def submit_agent_batch(
     daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Apply Agent's translated TSV for the current batch, enqueue/render completed pages, and advance."""
-    from cli_anything.manga_translator.core.export import render, run_inpaint
+    from cli_anything.manga_translator.pipeline.orchestrator import render, run_inpaint
 
     session_path, state = _load_session(project)
     idx = int(state.get("current_batch_index") or 0)
