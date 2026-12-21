@@ -5015,6 +5015,133 @@ def test_phase1_contracts_and_infra_layering() -> None:
     assert session_locked_save is infra_locked_save
 
 
+def test_phase2_translators_registry_and_contracts() -> None:
+    import ast
+    import sys
+
+    from cli_anything.manga_translator.contracts.models import TranslateReply
+    from cli_anything.manga_translator.contracts.protocols import TranslatorBackend
+    from cli_anything.manga_translator.core import api_translator as core_api_mod
+    from cli_anything.manga_translator.core import gemlatch_translator as core_gl_mod
+    from cli_anything.manga_translator.core import web_cdp_translator as core_cdp_mod
+    from cli_anything.manga_translator.translators import (
+        ApiTranslateError,
+        CmdTranslator,
+        GemlatchError,
+        WebCdpError,
+        get_translator,
+        get_translator_capabilities,
+        list_translators,
+    )
+
+    # 1. Registry defaults & capabilities
+    names = list_translators()
+    for expected in ("cdp", "gemlatch", "api", "cmd"):
+        assert expected in names
+        inst = get_translator(expected)
+        assert isinstance(inst, TranslatorBackend)
+
+    assert get_translator("cdp").capabilities().preferred_idle_flush_sec == 8.0
+    assert get_translator_capabilities("cdp").preferred_idle_flush_sec == 8.0
+    assert get_translator_capabilities("agent").name == "agent"
+
+    # Compatibility facades point to identical error classes
+    assert core_api_mod.ApiTranslateError is ApiTranslateError
+    assert core_gl_mod.GemlatchError is GemlatchError
+    assert core_cdp_mod.WebCdpError is WebCdpError
+
+    # 2. CmdTranslator round-trip via sys.executable -c
+    cmd_translator = CmdTranslator(
+        command=[
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.read(); sys.stdout.write('OUT:' + data.strip())",
+        ]
+    )
+    assert cmd_translator.health_check().ok is True
+    reply = cmd_translator.send_batch("0\tおはよう\n")
+    assert isinstance(reply, TranslateReply)
+    assert reply.text == "OUT:0\tおはよう"
+    assert reply.provider == "cmd"
+
+    # 3. translators/ layering: no heavy top-level deps, no export/cli imports, api.py independent of gemlatch_translator
+    pkg_root = Path(__file__).resolve().parent.parent
+    translators_dir = pkg_root / "translators"
+    assert translators_dir.is_dir()
+    py_files = sorted(translators_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for imp_node in _collect_top_level_imports(tree.body):
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                assert not (
+                    mod_name.endswith(".export")
+                    or ".core.export" in mod_name
+                    or mod_name == "core.export"
+                ), f"Forbidden core.export import {mod_name!r} in {rel}"
+                if py_file.name == "api.py":
+                    assert "gemlatch_translator" not in segments, (
+                        f"Forbidden gemlatch_translator import {mod_name!r} in {rel}"
+                    )
+
+
+
 
 
 

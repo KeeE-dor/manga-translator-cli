@@ -65,9 +65,12 @@ class EngineCapabilities:
 class TranslatorCapabilities:
     """Feature flags advertised by a text translation backend."""
 
-    name: str
+    name: str = ""
     supports_multimodal: bool = False
     supports_continue_chat: bool = False
     supports_glossary_extraction: bool = True
     supports_streaming: bool = False
     requires_browser: bool = False
+    supports_delete_old_chat: bool = False
+    preferred_idle_flush_sec: float = 0.0
+    requires_gateway: bool = False
