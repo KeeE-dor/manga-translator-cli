@@ -148,3 +148,8 @@ __all__ = [
     "supports_concurrent",
     "register_translator",
 ]
+
+def pipeline_modes() -> tuple[str, ...]:
+    """Preserve CLI ordering and include registered concurrent backends."""
+    modes = ("gemlatch", "cdp", "agent", "api", "cmd", "builtin")
+    return modes + tuple(k for k in list_translators() if k not in modes and supports_concurrent(k))

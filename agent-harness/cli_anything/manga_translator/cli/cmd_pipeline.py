@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import click
+from cli_anything.manga_translator.translators.registry import pipeline_modes
 from click.core import ParameterSource
 
 from cli_anything.manga_translator.cli.app import (
@@ -41,7 +42,7 @@ def pipeline() -> None:
     show_default=True,
     help="Vision/OCR/inpainting/rendering engine backend name (defaults to agent_cli.engine in config/config.json).",
 )
-@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "cdp", "agent", "api", "cmd", "builtin"]), default="gemlatch", show_default=True)
+@click.option("--via", "--mode", "via", type=click.Choice(pipeline_modes()), default="gemlatch", show_default=True)
 @click.option("--self-translate/--no-self-translate", default=False, show_default=True, help="Translate directly by the calling AI Agent without GemLatch (mutually exclusive with --via gemlatch / --via api).")
 @click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None, help="Override desktop API provider for --via api (defaults to config/config.json + .env).")
 @click.option("--api-model", default=None, help="Override desktop API model for --via api.")
@@ -206,6 +207,7 @@ def pipeline_run(
     ]
     try:
         effective_via, _effective_self = validate_cli_mode_exclusivity(
+        allowed_modes=pipeline_modes(),
             via=raw_via,
             self_translate=raw_self,
             via_from_cli=via_from_cli,

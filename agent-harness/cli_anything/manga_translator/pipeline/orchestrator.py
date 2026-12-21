@@ -856,7 +856,8 @@ def run_pipeline(
     }
 
     cmd_elapsed_ms: Optional[float] = None
-    if mode == "cmd":
+    def translate_cmd_stage():
+        nonlocal cmd_elapsed_ms
         if not translate_cmd:
             first_page_dir = Path(project["pages"][0]["image_path"]).parent if project.get("pages") else Path.cwd()
             tsv_path = first_page_dir / "manga_translator_work" / "cli_manifest.tsv"
@@ -914,7 +915,7 @@ def run_pipeline(
 
         apply_res = apply_translations(project, cmd_patch, keep_original_txt=False)
         summary["stages"]["apply"] = apply_res
-    elif mode == "api":
+    def translate_api():
         from cli_anything.manga_translator.translators.api import translate_via_api
 
         trans_res = translate_via_api(
@@ -955,7 +956,7 @@ def run_pipeline(
 
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
         summary["stages"]["apply"] = apply_res
-    elif mode == "cdp":
+    def translate_cdp():
         from cli_anything.manga_translator.translators.cdp.protocol import (
             check_cdp_health,
         )
@@ -1031,7 +1032,7 @@ def run_pipeline(
 
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
         summary["stages"]["apply"] = apply_res
-    else:
+    def translate_gemlatch():
         trans_res = translate_via_gemlatch(
             project,
             manifest,
@@ -1073,6 +1074,11 @@ def run_pipeline(
 
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False)
         summary["stages"]["apply"] = apply_res
+
+    handlers = {"cmd": translate_cmd_stage, "api": translate_api, "cdp": translate_cdp, "gemlatch": translate_gemlatch}
+    early_result = handlers[mode]()
+    if early_result is not None:
+        return early_result
 
     qa_page_indices = parse_pages_spec(pages_spec, len(project.get("pages") or [])) if pages_spec else None
     qa_t0 = time.monotonic()

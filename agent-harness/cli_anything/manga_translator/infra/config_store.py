@@ -185,6 +185,7 @@ def validate_cli_mode_exclusivity(
     via_from_cli: bool,
     self_translate_from_cli: bool,
     explicit_gemlatch_opts: Optional[list[str]] = None,
+    allowed_modes: tuple[str, ...] = ("gemlatch", "cdp", "agent", "api", "cmd", "builtin"),
 ) -> tuple[str, bool]:
     """Resolve effective ``(via, self_translate)`` while enforcing strict mutual exclusion.
 
@@ -192,7 +193,7 @@ def validate_cli_mode_exclusivity(
         ValueError: When Agent self-translation and GemLatch outsourcing are requested together.
     """
     norm_via = str(via or "gemlatch").strip().lower()
-    if norm_via not in {"agent", "gemlatch", "cdp", "api", "cmd", "builtin"}:
+    if norm_via not in allowed_modes:
         raise ValueError(
             f"Unsupported --via mode '{via}'. Expected agent, gemlatch, cdp, api, cmd, or builtin."
         )

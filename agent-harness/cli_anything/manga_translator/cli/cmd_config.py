@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 import click
+from cli_anything.manga_translator.translators.registry import pipeline_modes
 
 from cli_anything.manga_translator.cli.app import (
     _PASS_STATE,
@@ -121,7 +122,7 @@ def config_cli_set(state: _CliState, key: str, value: str) -> None:
     parsed = _parse_cli_value(value)
     if key == "via":
         norm_via = str(parsed or "").strip().lower()
-        if norm_via not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin"}:
+        if norm_via not in pipeline_modes():
             raise click.UsageError(
                 f"Invalid via '{norm_via}'. Expected gemlatch, cdp, agent, api, cmd, or builtin."
             )
