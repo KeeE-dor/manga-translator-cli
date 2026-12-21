@@ -418,18 +418,40 @@ def _select_or_open_tab(
 
     target_site = "gemini" if req_site == "auto" else req_site
     default_url = SITE_PROFILES[target_site]["default_url"]
-    encoded = urllib.parse.quote(default_url, safe="")
-    try:
-        created = _fetch_cdp_json(f"{endpoint}/json/new?{encoded}", timeout_sec=timeout_sec, method="PUT")
-    except Exception:
-        created = _fetch_cdp_json(f"{endpoint}/json/new?{encoded}", timeout_sec=timeout_sec, method="GET")
-    if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
-        raise WebCdpError(
-            f"Failed to open a new CDP tab for '{target_site}' at {endpoint}.",
-            exit_code=12,
-            error="cdp_tab_open_failed",
-        )
+    created = _open_background_tab(endpoint, default_url, timeout_sec)
     return target_site, created, True
+
+
+def _open_background_tab(endpoint: str, url: str, timeout: float) -> dict[str, Any]:
+    """Create an inactive target. Never fall back to the foreground HTTP new-tab endpoint."""
+    version = _fetch_cdp_json(f"{endpoint}/json/version", timeout_sec=timeout)
+    browser_ws = version.get("webSocketDebuggerUrl") if isinstance(version, dict) else None
+    if not browser_ws:
+        raise WebCdpError("Browser CDP socket unavailable. Open the site manually.", exit_code=12, error="cdp_tab_open_failed")
+
+    async def create() -> str:
+        import websockets
+
+        async with websockets.connect(browser_ws, open_timeout=timeout, close_timeout=timeout) as ws:
+            result = await _CdpSession(ws).send(
+                "Target.createTarget", {"url": url, "background": True}, timeout=timeout
+            )
+            return str(result.get("targetId") or "")
+
+    target = asyncio.run(create())
+    if target:
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                for tab in list_cdp_tabs(cdp_url=endpoint, timeout_sec=timeout):
+                    if tab.get("id") == target and tab.get("webSocketDebuggerUrl"):
+                        return tab
+                time.sleep(0.1)
+        except Exception:
+            _close_cdp_tab(endpoint, target)
+            raise
+        _close_cdp_tab(endpoint, target)
+    raise WebCdpError("Background tab unavailable. Open the site manually.", exit_code=12, error="cdp_tab_open_failed")
 
 
 class _CdpSession:
@@ -523,7 +545,12 @@ async def _run_cdp_interaction(
         async with websockets.connect(ws_url, max_size=32 * 1024 * 1024, ping_interval=20, ping_timeout=20) as ws:
             cdp = _CdpSession(ws)
             await cdp.send("Page.enable")
-            await cdp.send("Page.bringToFront")
+            # Input is dispatched to this target, without activating the browser window.
+            try:
+                await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except WebCdpError as exc:
+                if exc.error != "cdp_protocol_error":
+                    raise
 
             if not continue_chat:
                 if delete_old_chat_url and site_key == "gemini":

@@ -163,3 +163,34 @@ def test_pipeline_modules_keep_layer_boundaries():
                 assert all(not alias.name.startswith("cli_anything") for alias in node.names)
     runner = ast.parse((package / "pipeline/concurrent_runner.py").read_text(encoding="utf8"))
     assert not any(isinstance(n, ast.Nonlocal) for n in ast.walk(runner))
+
+
+def test_cdp_background_target(monkeypatch):
+    import inspect
+    import json
+    import sys
+    from types import SimpleNamespace
+    from cli_anything.manga_translator.translators.cdp import protocol
+
+    sent = []
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+        async def recv(self):
+            return json.dumps({"id": 1, "result": {"targetId": "new"}})
+
+    monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=lambda *a, **kw: Socket()))
+    monkeypatch.setattr(protocol, "_fetch_cdp_json", lambda *a, **kw: {"webSocketDebuggerUrl": "ws://localhost"})
+    monkeypatch.setattr(protocol, "list_cdp_tabs", lambda **kw: [{"id": "new", "webSocketDebuggerUrl": "ws://localhost/tab"}])
+    assert protocol._open_background_tab("http://localhost", "https://gemini.google.com/", 1)["id"] == "new"
+    assert sent[0]["method"] == "Target.createTarget"
+    assert sent[0]["params"]["background"] is True
+    assert "Page.bringToFront" not in inspect.getsource(protocol._run_cdp_interaction)
