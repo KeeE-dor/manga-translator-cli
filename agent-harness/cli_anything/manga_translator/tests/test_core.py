@@ -5115,13 +5115,21 @@ def test_phase2_translators_registry_and_contracts() -> None:
         rel = py_file.relative_to(pkg_root).as_posix()
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
 
-        for imp_node in _collect_top_level_imports(tree.body):
+        top_level_import_nodes = _collect_top_level_imports(tree.body)
+        for imp_node in top_level_import_nodes:
             for mod_name in _extract_mods(imp_node):
                 for bad in forbidden_top_level:
                     assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
                         f"Forbidden top-level import {mod_name!r} in {rel}"
                     )
+                assert not (
+                    mod_name.endswith(".export")
+                    or ".core.export" in mod_name
+                    or mod_name == "core.export"
+                ), f"Forbidden top-level core.export import {mod_name!r} in {rel}"
 
+        # Phase 3 will switch translators/agent/translator.py lazy core.export calls to EngineSession.
+        allow_lazy_export = rel == "translators/agent/translator.py"
         for node in ast.walk(tree):
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
@@ -5130,15 +5138,58 @@ def test_phase2_translators_registry_and_contracts() -> None:
                 assert "manga_translator_cli" not in segments, (
                     f"Forbidden CLI import {mod_name!r} in {rel}"
                 )
-                assert not (
-                    mod_name.endswith(".export")
-                    or ".core.export" in mod_name
-                    or mod_name == "core.export"
-                ), f"Forbidden core.export import {mod_name!r} in {rel}"
+                if not allow_lazy_export:
+                    assert not (
+                        mod_name.endswith(".export")
+                        or ".core.export" in mod_name
+                        or mod_name == "core.export"
+                    ), f"Forbidden core.export import {mod_name!r} in {rel}"
                 if py_file.name == "api.py":
                     assert "gemlatch_translator" not in segments, (
                         f"Forbidden gemlatch_translator import {mod_name!r} in {rel}"
                     )
+
+
+def test_phase2_agent_translator_and_daemon_compat() -> None:
+    from cli_anything.manga_translator.core import agent_daemon as core_daemon_mod
+    from cli_anything.manga_translator.core import agent_translator as core_agent_mod
+    from cli_anything.manga_translator.translators import agent as agent_pkg
+    from cli_anything.manga_translator.translators.agent import daemon as agent_daemon_mod
+    from cli_anything.manga_translator.translators.agent import translator as agent_translator_mod
+
+    # Module-level compatibility facades alias the migrated implementation modules
+    assert core_daemon_mod is agent_daemon_mod
+    assert core_agent_mod is agent_translator_mod
+
+    # Public symbols match across translators.agent, submodules, and core facades
+    for sym in (
+        "AGENT_SESSION_FILENAME",
+        "AGENT_BATCHES_DIRNAME",
+        "MIN_CACHE_TEXT_LEN",
+        "get_agent_session_path",
+        "start_agent_session",
+        "get_current_agent_batch",
+        "get_agent_status",
+        "submit_agent_batch",
+        "abort_agent_session",
+    ):
+        assert getattr(agent_pkg, sym) is getattr(agent_translator_mod, sym)
+        assert getattr(core_agent_mod, sym) is getattr(agent_translator_mod, sym)
+
+    for sym in (
+        "AGENT_DAEMON_FILENAME",
+        "AgentGpuDaemonServer",
+        "AgentDaemonClient",
+        "get_agent_daemon_path",
+        "in_done",
+        "connect_daemon",
+        "stop_daemon",
+        "start_daemon",
+        "main",
+    ):
+        assert getattr(agent_pkg, sym) is getattr(agent_daemon_mod, sym)
+        assert getattr(core_daemon_mod, sym) is getattr(agent_daemon_mod, sym)
+
 
 
 
