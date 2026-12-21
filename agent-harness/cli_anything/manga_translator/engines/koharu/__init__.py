@@ -6,9 +6,13 @@ from cli_anything.manga_translator.engines.koharu.agent_daemon import (
     KoharuAgentBridgeController,
     agent_reply_to_koharu_json,
     http_agent_request,
+    is_pid_alive,
     koharu_json_to_compact_tsv,
     parse_koharu_source_json,
+    pick_available_loopback_port,
     spawn_koharu_agent_daemon,
+    terminate_pid,
+    wait_pid_exit,
 )
 from cli_anything.manga_translator.engines.koharu.engine import (
     DEFAULT_KOHARU_MCP_URL,
@@ -39,9 +43,13 @@ __all__ = [
     "ensure_koharu_ready",
     "find_koharu_binary",
     "http_agent_request",
+    "is_pid_alive",
     "koharu_json_to_compact_tsv",
     "map_target_lang_to_bcp47",
     "parse_koharu_source_json",
     "patch_koharu_config_toml",
+    "pick_available_loopback_port",
     "spawn_koharu_agent_daemon",
+    "terminate_pid",
+    "wait_pid_exit",
 ]

@@ -7526,7 +7526,8 @@ def test_koharu_via_agent_bridge_full_lifecycle(tmp_path: Path, monkeypatch: Any
         assert "[BR]" in start_res["source_tsv"]
         assert Path(start_res["source_tsv_file"]).is_file()
         assert Path(start_res["source_json_file"]).is_file()
-        assert (work_dir / "agent_session.json").is_file()
+        assert (work_dir / "koharu_agent_session.json").is_file()
+        assert (work_dir / "koharu_agent_batches").is_dir()
 
         status_res = agent_router.get_agent_status(proj)
         assert status_res["ok"] is True
@@ -7556,7 +7557,7 @@ def test_koharu_via_agent_bridge_full_lifecycle(tmp_path: Path, monkeypatch: Any
         assert done_res["ok"] is True
         assert done_res["status"] == "completed"
         assert len(done_res["exported_files"]) == 2
-        assert not (work_dir / "agent_session.json").exists()
+        assert not (work_dir / "koharu_agent_session.json").exists()
 
         assert mcp_state["received_translations"]["pg_1"] == {"01": "早安\n世界", "02": "谢谢"}
         assert mcp_state["received_translations"]["pg_2"] == {"01": "再见", "02": "回头见"}
@@ -7583,12 +7584,12 @@ def test_koharu_via_agent_bridge_full_lifecycle(tmp_path: Path, monkeypatch: Any
             daemon_idle_timeout=60,
         )
         assert abort_start["status"] == "awaiting_agent_translation"
-        assert (work_dir / "agent_session.json").is_file()
+        assert (work_dir / "koharu_agent_session.json").is_file()
 
         abort_res = agent_router.abort_agent_session(proj)
         assert abort_res["ok"] is True
         assert abort_res["status"] == "aborted"
-        assert not (work_dir / "agent_session.json").exists()
+        assert not (work_dir / "koharu_agent_session.json").exists()
 
         restore_deadline = time.monotonic() + 5.0
         while time.monotonic() < restore_deadline and cfg_path.read_bytes() != orig_cfg_bytes:
@@ -7599,3 +7600,372 @@ def test_koharu_via_agent_bridge_full_lifecycle(tmp_path: Path, monkeypatch: Any
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=5.0)
+
+
+def test_koharu_agent_restart_conflict_and_port_fallback(tmp_path: Path, monkeypatch: Any) -> None:
+    """Phase D2: occupied port + stale active session auto-aborts old daemon and falls back to an available port."""
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cli_anything.manga_translator.engines.koharu import agent_daemon as ad_mod
+    from cli_anything.manga_translator.engines.koharu import engine as ke_mod
+
+    ch_dir = tmp_path / "ch_restart"
+    ch_dir.mkdir(parents=True, exist_ok=True)
+    img1 = ch_dir / "001.png"
+    img1.write_bytes(b"png1")
+    proj = {"pages": [{"image_path": str(img1)}], "config_overrides": {}}
+    work_dir = ch_dir / "manga_translator_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Occupy a loopback port so preferred port is busy
+    busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy_sock.bind(("127.0.0.1", 0))
+    busy_sock.listen(1)
+    busy_port = int(busy_sock.getsockname()[1])
+
+    # Fake old bridge HTTP server recording /agent/abort
+    old_abort_hits = {"count": 0}
+
+    class _OldAbortHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/agent/abort":
+                old_abort_hits["count"] += 1
+            raw = b'{"ok": true, "status": "aborted"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    old_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OldAbortHandler)
+    old_port = int(old_srv.server_address[1])
+    old_thread = threading.Thread(target=old_srv.serve_forever, daemon=True)
+    old_thread.start()
+
+    # Spawn a real sleeper subprocess as the stale daemon PID (does not exit on HTTP abort -> must be terminated)
+    old_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert ad_mod.is_pid_alive(old_proc.pid) is True
+        fallback_port = ad_mod.pick_available_loopback_port(busy_port)
+        assert fallback_port != busy_port
+        assert fallback_port > 0
+
+        (work_dir / "koharu_agent_session.json").write_text(
+            json.dumps(
+                {
+                    "engine": "koharu",
+                    "via": "agent",
+                    "pid": old_proc.pid,
+                    "bridge_url": f"http://127.0.0.1:{old_port}",
+                    "token": "old-tok",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        spawned_cfg: dict[str, Any] = {}
+
+        def _fake_spawn(cfg: dict[str, Any], wd: Path) -> int:
+            spawned_cfg.update(cfg)
+            picked = int(cfg["bridge_port"])
+            Path(cfg["ready_file"]).write_text(
+                json.dumps({"ok": True, "pid": 999999, "port": picked, "bridge_url": f"http://127.0.0.1:{picked}"}),
+                encoding="utf-8",
+            )
+            return 999999
+
+        def _fake_http(bridge_url: str, path: str, token: str, method: str = "GET", payload: Any = None, timeout: float = 15.0) -> dict[str, Any]:
+            if bridge_url == f"http://127.0.0.1:{old_port}":
+                return ad_mod.http_agent_request(bridge_url, path, token, method=method, payload=payload, timeout=timeout)
+            return {
+                "status": "awaiting_agent_translation",
+                "total_batches": 1,
+                "batch_index": 1,
+                "pending": {
+                    "task_id": "t-new-1",
+                    "batch_index": 1,
+                    "total_batches": 1,
+                    "source_tsv_file": str(work_dir / "koharu_agent_batches" / "p1.tsv"),
+                    "source_json_file": str(work_dir / "koharu_agent_batches" / "p1.json"),
+                    "source_tsv": "#P0\n0\thi\n",
+                    "source_json": {"01": "hi"},
+                    "expected_keys": ["01"],
+                },
+            }
+
+        monkeypatch.setattr(ke_mod, "spawn_koharu_agent_daemon", _fake_spawn)
+        monkeypatch.setattr(ke_mod, "http_agent_request", _fake_http)
+        monkeypatch.setattr(ke_mod, "wait_pid_exit", lambda pid, timeout=5.0: ad_mod.wait_pid_exit(pid, timeout=0.2))
+
+        t0 = time.monotonic()
+        eng = ke_mod.KoharuEngine(bridge_port=busy_port, auto_launch=False)
+        res = eng.start_agent_bridge_session(
+            proj,
+            image_paths=[str(img1)],
+            bridge_port=busy_port,
+            timeout_sec=1200,
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+        assert old_abort_hits["count"] == 1
+        assert ad_mod.wait_pid_exit(old_proc.pid, timeout=2.0) is True
+        assert spawned_cfg["bridge_port"] != busy_port
+        assert res["status"] == "awaiting_agent_translation"
+        saved = json.loads((work_dir / "koharu_agent_session.json").read_text(encoding="utf-8"))
+        assert saved["timeout_sec"] == 1200
+        assert saved["bridge_port"] == spawned_cfg["bridge_port"]
+    finally:
+        ad_mod.terminate_pid(old_proc.pid)
+        try:
+            old_proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        busy_sock.close()
+        old_srv.shutdown()
+        old_srv.server_close()
+        old_thread.join(timeout=2.0)
+
+
+def test_koharu_agent_daemon_early_crash_fails_fast_and_cleans_config(tmp_path: Path, monkeypatch: Any) -> None:
+    """Phase D2: daemon crashing on startup fails in <2s with log tail and cleans koharu_agent_daemon_config.json."""
+    import subprocess
+    import sys
+    import time
+
+    from cli_anything.manga_translator.engines.koharu import engine as ke_mod
+
+    ch_dir = tmp_path / "ch_crash"
+    ch_dir.mkdir(parents=True, exist_ok=True)
+    img1 = ch_dir / "001.png"
+    img1.write_bytes(b"png1")
+    proj = {"pages": [{"image_path": str(img1)}], "config_overrides": {}}
+    work_dir = ch_dir / "manga_translator_work"
+
+    def _crashing_spawn(cfg: dict[str, Any], wd: Path) -> int:
+        wd.mkdir(parents=True, exist_ok=True)
+        (wd / "koharu_agent_daemon_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (wd / "koharu_agent_daemon.log").write_text(
+            "Traceback...\nSimulatedFatalCrash: cannot bind bridge port\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+        proc.wait(timeout=5.0)
+        return int(proc.pid)
+
+    monkeypatch.setattr(ke_mod, "spawn_koharu_agent_daemon", _crashing_spawn)
+
+    t0 = time.monotonic()
+    eng = ke_mod.KoharuEngine(bridge_port=0, auto_launch=False)
+    with pytest.raises(RuntimeError) as exc_info:
+        eng.start_agent_bridge_session(proj, image_paths=[str(img1)], bridge_port=0, timeout_sec=30)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert "SimulatedFatalCrash: cannot bind bridge port" in str(exc_info.value)
+    assert not (work_dir / "koharu_agent_daemon_config.json").exists()
+
+
+def test_agent_router_koharu_and_mtu_session_isolation(tmp_path: Path) -> None:
+    """Phase D2: koharu_agent_session.json and MTU agent_session.json stay isolated and route cleanly."""
+    from cli_anything.manga_translator.engines.koharu.engine import KoharuEngine
+    from cli_anything.manga_translator.pipeline import agent_router
+
+    ch_dir = tmp_path / "ch_iso"
+    ch_dir.mkdir(parents=True, exist_ok=True)
+    img1 = ch_dir / "001.png"
+    img1.write_bytes(b"png1")
+    proj = {"pages": [{"image_path": str(img1)}], "config_overrides": {}}
+    work_dir = ch_dir / "manga_translator_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. MTU session only -> routes to mtu
+    mtu_session = work_dir / "agent_session.json"
+    mtu_batches = work_dir / "agent_batches"
+    mtu_batches.mkdir(parents=True, exist_ok=True)
+    (mtu_batches / "batch_1.txt").write_text("mtu", encoding="utf-8")
+    mtu_session.write_text(json.dumps({"engine": "mtu", "batch": 1}), encoding="utf-8")
+    assert agent_router._resolve_session_engine(proj) == "mtu"
+
+    # 2. Koharu session coexists -> routes to koharu without touching MTU session
+    koharu_session = work_dir / "koharu_agent_session.json"
+    koharu_batches = work_dir / "koharu_agent_batches"
+    koharu_batches.mkdir(parents=True, exist_ok=True)
+    (koharu_batches / "page_1.tsv").write_text("#P0\n0\thi\n", encoding="utf-8")
+    koharu_session.write_text(json.dumps({"engine": "koharu", "pid": 123}), encoding="utf-8")
+    assert agent_router._resolve_session_engine(proj) == "koharu"
+
+    # 3. Koharu cleanup removes only koharu files and preserves MTU session + batches
+    KoharuEngine._cleanup_agent_session_files(proj, keep_batches=False)
+    assert not koharu_session.exists()
+    assert not koharu_batches.exists()
+    assert mtu_session.is_file()
+    assert (mtu_batches / "batch_1.txt").is_file()
+    assert agent_router._resolve_session_engine(proj) == "mtu"
+
+    # 4. Legacy agent_session.json with engine=koharu still supported for read & cleanup
+    mtu_session.write_text(json.dumps({"engine": "koharu", "bridge_url": "http://127.0.0.1:19999", "token": "t"}), encoding="utf-8")
+    assert agent_router._resolve_session_engine(proj) == "koharu"
+    loaded_path, loaded_data = KoharuEngine._load_agent_session(proj)
+    assert loaded_path == mtu_session
+    assert loaded_data["engine"] == "koharu"
+    KoharuEngine._cleanup_agent_session_files(proj, keep_batches=False)
+    assert not mtu_session.exists()
+
+
+def test_cdp_thinking_stall_without_stop_button_and_meta_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Phase D2: Thinking stall triggers even when saw_generating=False; model_switch cleans menu on error; meta passthrough & skip_missing warning."""
+    import asyncio
+    import sys
+    import threading
+    import types
+
+    from cli_anything.manga_translator.engines.koharu.agent_daemon import KoharuAgentBridgeController
+    from cli_anything.manga_translator.translators import prompt_kit as pk_mod
+    from cli_anything.manga_translator.translators.cdp import protocol as cdp_mod
+
+    monkeypatch.setenv("MANGA_TRANSLATOR_CDP_THINKING_TIMEOUT", "60")
+    monkeypatch.setenv("MANGA_TRANSLATOR_CDP_MODEL", "none")
+    monkeypatch.setenv("MANGA_TRANSLATOR_CDP_THINKING_LEVEL", "none")
+
+    class _FakeNoStopStallWs:
+        def __init__(self) -> None:
+            self._queue: list[str] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def send(self, raw: str) -> None:
+            req = json.loads(raw)
+            msg_id = req["id"]
+            method = req["method"]
+            params = req.get("params") or {}
+            value: Any = {}
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression") or "")
+                if expr == "window.location.href":
+                    value = "https://gemini.google.com/app/stall-no-stop"
+                elif "offsetParent !== null) return s;" in expr:
+                    value = "div.ql-editor"
+                elif "lastText" in expr:
+                    value = {"count": 0, "lastText": "", "sel": ""}
+                elif "range.selectNodeContents" in expr:
+                    value = True
+                elif "btn.click()" in expr and "stopSels" in expr:
+                    value = False
+                elif "btn.click()" in expr:
+                    value = True
+                elif "stopSels" in expr:
+                    value = {
+                        "generating": False,
+                        "count": 1,
+                        "text": "Thinking…",
+                        "url": "https://gemini.google.com/app/stall-no-stop",
+                    }
+                else:
+                    value = None
+                self._queue.append(json.dumps({"id": msg_id, "result": {"result": {"value": value}}}))
+            else:
+                self._queue.append(json.dumps({"id": msg_id, "result": {}}))
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+    fake_ws_exc = types.SimpleNamespace(WebSocketException=Exception)
+    fake_ws_mod = types.SimpleNamespace(exceptions=fake_ws_exc, connect=lambda *a, **kw: _FakeNoStopStallWs())
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    monkeypatch.setitem(sys.modules, "websockets.exceptions", fake_ws_exc)
+
+    fake_now = [0.0]
+
+    async def _fast_sleep(sec: float) -> None:
+        fake_now[0] += float(sec)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_mod.time, "monotonic", lambda: fake_now[0])
+        mp.setattr(cdp_mod.asyncio, "sleep", _fast_sleep)
+        with pytest.raises(cdp_mod.WebCdpError) as exc_info:
+            asyncio.run(
+                cdp_mod._run_cdp_interaction(
+                    "ws://127.0.0.1:9333/devtools/page/1",
+                    "translate",
+                    site_key="gemini",
+                    profile=cdp_mod.load_cdp_site_profile("gemini"),
+                    timeout_sec=180,
+                    continue_chat=True,
+                    delete_old_chat_url=None,
+                    attach_files=None,
+                )
+            )
+    assert exc_info.value.exit_code == 5
+    assert exc_info.value.error == "cdp_thinking_stall"
+    assert exc_info.value.details["saw_generating"] is False
+    assert exc_info.value.details["retry_fresh_chat"] is True
+
+    # Verify _ensure_gemini_model_and_thinking sends Escape on exception and records error
+    escape_events: list[dict[str, Any]] = []
+
+    class _BoomCdp:
+        async def eval_js(self, expr: str) -> Any:
+            if "btn.click()" in expr:
+                return True
+            if "menuitemradio" in expr:
+                raise RuntimeError("menu dom exploded")
+            return {"text": "Flash", "aria": "Model selector"}
+
+        async def send(self, method: str, params: dict[str, Any]) -> None:
+            if method == "Input.dispatchKeyEvent" and params.get("key") == "Escape":
+                escape_events.append(params)
+
+    switch_res = asyncio.run(
+        cdp_mod._ensure_gemini_model_and_thinking(
+            _BoomCdp(),  # type: ignore[arg-type]
+            target_model="helium",
+            target_thinking="low",
+            check_thinking=True,
+        )
+    )
+    assert "menu dom exploded" in str(switch_res.get("error") or "")
+    assert len(escape_events) >= 2
+
+    # Verify _extract_reply_meta passes through retried_after_thinking_stall and model_switch
+    meta = pk_mod._extract_reply_meta(
+        {
+            "provider": "cdp",
+            "retried_after_thinking_stall": True,
+            "model_switch": switch_res,
+        }
+    )
+    assert meta["retried_after_thinking_stall"] is True
+    assert meta["model_switch"] == switch_res
+
+    # Verify KoharuAgentBridgeController.submit logs stderr warning on skip_missing=True with missing keys
+    ctrl = KoharuAgentBridgeController(token="tok", batches_dir=tmp_path / "b", total_pages=1)
+    ctrl.pending_event = threading.Event()
+    ctrl.pending_task = {
+        "task_id": "t-warn",
+        "batch_index": 1,
+        "total_batches": 1,
+        "source_json": {"01": "hello", "02": "world"},
+        "expected_keys": ["01", "02"],
+    }
+    sub_res = ctrl.submit("t-warn", "#P0\n0\t你好\n", skip_missing=True)
+    assert sub_res["ok"] is True
+    assert sub_res["filled_missing_keys"] == ["02"]
+    assert "02" in str(sub_res.get("warning") or "")
+    captured = capsys.readouterr()
+    assert "skip_missing=True" in captured.err
+    assert "02" in captured.err

@@ -75,6 +75,19 @@ async def _ensure_gemini_model_and_thinking(
         return result
 
     btn_sel = 'button[data-test-id="bard-mode-menu-button"]'
+
+    async def _close_menu(times: int = 1) -> None:
+        for _ in range(times):
+            await cdp.send(
+                "Input.dispatchKeyEvent",
+                {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+            )
+            await cdp.send(
+                "Input.dispatchKeyEvent",
+                {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+            )
+            await asyncio.sleep(0.1)
+
     try:
         info = await cdp.eval_js(
             f"""(() => {{
@@ -106,18 +119,6 @@ async def _ensure_gemini_model_and_thinking(
                     }})()"""
                 )
             )
-
-        async def _close_menu(times: int = 1) -> None:
-            for _ in range(times):
-                await cdp.send(
-                    "Input.dispatchKeyEvent",
-                    {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
-                )
-                await cdp.send(
-                    "Input.dispatchKeyEvent",
-                    {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
-                )
-                await asyncio.sleep(0.1)
 
         if not await _open_menu():
             return result
@@ -191,7 +192,12 @@ async def _ensure_gemini_model_and_thinking(
 
         await _close_menu(times=2)
         return result
-    except Exception:
+    except Exception as exc:
+        result["error"] = str(exc)
+        try:
+            await _close_menu(times=2)
+        except Exception:
+            pass
         return result
 
 
@@ -837,6 +843,8 @@ async def _run_cdp_interaction(
             stable_ticks = 0
             saw_new = False
             saw_generating = False
+            placeholder_since_ts: Optional[float] = None
+            last_placeholder_text = ""
             final_text = ""
 
             poll_js = f"""
@@ -912,14 +920,30 @@ async def _run_cdp_interaction(
                         stable_ticks = 0
                 else:
                     stable_ticks = 0
+                    if not saw_new and cur_text and is_placeholder:
+                        if placeholder_since_ts is None or cur_text != last_placeholder_text:
+                            placeholder_since_ts = time.monotonic()
+                            last_placeholder_text = cur_text
+                    else:
+                        placeholder_since_ts = None
+                        last_placeholder_text = ""
 
+                now_ts = time.monotonic()
+                stalled_generating = saw_generating and (now_ts - poll_start_ts) >= thinking_stall_timeout
+                stalled_placeholder = (
+                    placeholder_since_ts is not None
+                    and (now_ts - placeholder_since_ts) >= thinking_stall_timeout
+                )
                 if (
                     not saw_new
-                    and saw_generating
                     and thinking_stall_timeout > 0.0
-                    and (time.monotonic() - poll_start_ts) >= thinking_stall_timeout
+                    and (stalled_generating or stalled_placeholder)
                 ):
-                    stalled_sec = time.monotonic() - poll_start_ts
+                    stalled_sec = (
+                        (now_ts - poll_start_ts)
+                        if stalled_generating
+                        else (now_ts - float(placeholder_since_ts or poll_start_ts))
+                    )
                     stop_click_js = f"""
                     (() => {{
                         const stopSels = {json.dumps(stop_sels)};
@@ -948,6 +972,7 @@ async def _run_cdp_interaction(
                             "url": current_url,
                             "stalled_sec": round(stalled_sec, 1),
                             "stop_clicked": stop_clicked,
+                            "saw_generating": saw_generating,
                             "retry_fresh_chat": True,
                         },
                     )
@@ -989,7 +1014,11 @@ async def _run_cdp_interaction(
                 "cdp_site": site_key,
                 "attachment_verified": attachment_verified,
             }
-            if model_switch_info.get("model_switched") or model_switch_info.get("thinking_switched"):
+            if (
+                model_switch_info.get("model_switched")
+                or model_switch_info.get("thinking_switched")
+                or model_switch_info.get("error")
+            ):
                 result["model_switch"] = model_switch_info
             if prompt_truncated:
                 result["prompt_truncated"] = True

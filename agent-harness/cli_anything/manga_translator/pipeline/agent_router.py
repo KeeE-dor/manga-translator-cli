@@ -21,7 +21,11 @@ def _project_work_dir(project: dict[str, Any]) -> Path:
 
 
 def _resolve_session_engine(project: dict[str, Any]) -> str:
-    session_path = _project_work_dir(project) / "agent_session.json"
+    work_dir = _project_work_dir(project)
+    koharu_session_path = work_dir / "koharu_agent_session.json"
+    if koharu_session_path.is_file():
+        return "koharu"
+    session_path = work_dir / "agent_session.json"
     if not session_path.is_file():
         return "mtu"
     try:

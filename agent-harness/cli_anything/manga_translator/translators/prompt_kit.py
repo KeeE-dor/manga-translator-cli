@@ -536,6 +536,8 @@ def _extract_reply_meta(rep: Any) -> dict[str, Any]:
         "prompt_truncated",
         "prompt_expected_len",
         "prompt_inserted_len",
+        "retried_after_thinking_stall",
+        "model_switch",
     ):
         if k in rep and rep[k] is not None:
             out[k] = rep[k]

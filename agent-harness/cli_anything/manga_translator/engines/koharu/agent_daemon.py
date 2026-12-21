@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -437,6 +440,14 @@ class KoharuAgentBridgeController:
 
             self.submitted_json = json.dumps(parsed_obj, ensure_ascii=False)
             ev = self.pending_event
+            warning_msg: Optional[str] = None
+            if skip_missing and missing_keys:
+                warning_msg = (
+                    f"Koharu agent submit (task_id={expected_tid}, batch={self.pending_task['batch_index']}): "
+                    f"skip_missing=True filled {len(missing_keys)} missing key(s) with source text: "
+                    f"{', '.join(missing_keys)}"
+                )
+                print(f"[koharu-agent] WARNING: {warning_msg}", file=sys.stderr, flush=True)
             resp = {
                 "ok": True,
                 "status": "accepted",
@@ -444,6 +455,7 @@ class KoharuAgentBridgeController:
                 "batch_index": self.pending_task["batch_index"],
                 "total_batches": self.pending_task["total_batches"],
                 "filled_missing_keys": missing_keys,
+                "warning": warning_msg,
             }
             ev.set()
             return resp
@@ -704,6 +716,141 @@ def run_daemon_main(config_path: Path) -> None:
             time.sleep(1.5 if not ctrl.aborted else 0.3)
 
 
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with ``pid`` is currently running."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+        if not handle:
+            err = kernel32.GetLastError()
+            return err == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok) and int(exit_code.value) == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def wait_pid_exit(pid: int, timeout: float = 5.0) -> bool:
+    """Poll until ``pid`` exits or ``timeout`` seconds elapse. Returns True if exited."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid_int <= 0:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while is_pid_alive(pid_int):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def terminate_pid(pid: int) -> None:
+    """Best-effort force-terminate ``pid`` across Windows and POSIX."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid_int <= 0 or not is_pid_alive(pid_int):
+        return
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_TERMINATE = 0x0001
+            handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid_int)
+            if handle:
+                try:
+                    if kernel32.TerminateProcess(handle, 1):
+                        return
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid_int), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            pass
+        return
+
+    try:
+        os.kill(pid_int, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    if not wait_pid_exit(pid_int, timeout=1.0):
+        try:
+            os.kill(pid_int, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _is_loopback_port_available(port: int) -> bool:
+    if port <= 0 or port > 65535:
+        return False
+    # Probe via connect_ex first so sockets bound with SO_REUSEADDR on Windows are detected as occupied.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.05)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                return False
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if sys.platform == "win32" and exclusive is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                except OSError:
+                    pass
+            sock.bind(("127.0.0.1", port))
+            return True
+    except OSError:
+        return False
+
+
+def pick_available_loopback_port(preferred_port: int) -> int:
+    """Return ``preferred_port`` if bindable on 127.0.0.1, else probe +1..+32, else 0."""
+    port = int(preferred_port)
+    if port <= 0:
+        return 0
+    if _is_loopback_port_available(port):
+        return port
+    for offset in range(1, 33):
+        candidate = port + offset
+        if candidate > 65535:
+            break
+        if _is_loopback_port_available(candidate):
+            return candidate
+    return 0
+
+
 def spawn_koharu_agent_daemon(config_payload: dict[str, Any], work_dir: Path) -> int:
     """Spawn the detached Koharu agent bridge daemon process and return its PID."""
     work_dir = Path(work_dir)
@@ -796,10 +943,14 @@ __all__ = [
     "KoharuAgentBridgeController",
     "agent_reply_to_koharu_json",
     "http_agent_request",
+    "is_pid_alive",
     "koharu_json_to_compact_tsv",
     "parse_koharu_source_json",
+    "pick_available_loopback_port",
     "run_daemon_main",
     "spawn_koharu_agent_daemon",
+    "terminate_pid",
+    "wait_pid_exit",
 ]
 
 

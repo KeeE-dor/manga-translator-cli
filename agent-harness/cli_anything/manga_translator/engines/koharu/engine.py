@@ -17,7 +17,11 @@ from cli_anything.manga_translator.contracts.models import (
 )
 from cli_anything.manga_translator.engines.koharu.agent_daemon import (
     http_agent_request,
+    is_pid_alive,
+    pick_available_loopback_port,
     spawn_koharu_agent_daemon,
+    terminate_pid,
+    wait_pid_exit,
 )
 from cli_anything.manga_translator.engines.koharu.launcher import (
     KoharuConfigOverlay,
@@ -30,6 +34,9 @@ from cli_anything.manga_translator.engines.koharu.openai_bridge import (
 )
 
 DEFAULT_KOHARU_MCP_URL: str = "http://127.0.0.1:7878/mcp"
+KOHARU_AGENT_SESSION_FILENAME: str = "koharu_agent_session.json"
+LEGACY_AGENT_SESSION_FILENAME: str = "agent_session.json"
+KOHARU_AGENT_BATCHES_DIRNAME: str = "koharu_agent_batches"
 
 
 def _load_koharu_core() -> dict[str, Any]:
@@ -1068,26 +1075,43 @@ class KoharuEngine:
 
     @classmethod
     def _agent_session_path(cls, project: dict[str, Any]) -> Path:
-        return cls._agent_work_dir(project) / "agent_session.json"
+        return cls._agent_work_dir(project) / KOHARU_AGENT_SESSION_FILENAME
+
+    @classmethod
+    def _find_existing_agent_session(cls, project: dict[str, Any]) -> Optional[tuple[Path, dict[str, Any]]]:
+        work_dir = cls._agent_work_dir(project)
+        primary = work_dir / KOHARU_AGENT_SESSION_FILENAME
+        if primary.is_file():
+            data = json.loads(primary.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Corrupted Agent session file: {primary}")
+            return primary, data
+        legacy = work_dir / LEGACY_AGENT_SESSION_FILENAME
+        if legacy.is_file():
+            try:
+                data = json.loads(legacy.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            if isinstance(data, dict) and str(data.get("engine") or "").strip().lower() == "koharu":
+                return legacy, data
+        return None
 
     @classmethod
     def _load_agent_session(cls, project: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
-        session_path = cls._agent_session_path(project)
-        if not session_path.is_file():
+        found = cls._find_existing_agent_session(project)
+        if found is None:
+            session_path = cls._agent_session_path(project)
             raise FileNotFoundError(
                 f"No active Koharu Agent session found at {session_path}. "
                 "Start one with: pipeline run <dir> --engine koharu --via agent"
             )
-        data = json.loads(session_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"Corrupted Agent session file: {session_path}")
-        return session_path, data
+        return found
 
     @classmethod
     def _cleanup_agent_session_files(cls, project: dict[str, Any], *, keep_batches: bool = False) -> None:
         work_dir = cls._agent_work_dir(project)
         for name in (
-            "agent_session.json",
+            KOHARU_AGENT_SESSION_FILENAME,
             "koharu_agent_ready.json",
             "koharu_agent_daemon_config.json",
         ):
@@ -1097,10 +1121,67 @@ class KoharuEngine:
                     p.unlink()
                 except OSError:
                     pass
+        legacy = work_dir / LEGACY_AGENT_SESSION_FILENAME
+        if legacy.is_file():
+            try:
+                legacy_data = json.loads(legacy.read_text(encoding="utf-8"))
+                if isinstance(legacy_data, dict) and str(legacy_data.get("engine") or "").strip().lower() == "koharu":
+                    legacy.unlink()
+            except Exception:
+                pass
         if not keep_batches:
-            batches_dir = work_dir / "agent_batches"
+            batches_dir = work_dir / KOHARU_AGENT_BATCHES_DIRNAME
             if batches_dir.is_dir():
                 shutil.rmtree(batches_dir, ignore_errors=True)
+
+    @staticmethod
+    def _read_daemon_log_tail(work_dir: Path, *, max_chars: int = 1600) -> str:
+        log_file = work_dir / "koharu_agent_daemon.log"
+        if not log_file.is_file():
+            return ""
+        try:
+            text = log_file.read_text(encoding="utf-8", errors="replace").strip()
+            if len(text) > max_chars:
+                return text[-max_chars:]
+            return text
+        except OSError:
+            return ""
+
+    @classmethod
+    def _stop_existing_agent_session(cls, project: dict[str, Any]) -> None:
+        """Abort and clean up any leftover Koharu agent session before launching a new one."""
+        try:
+            found = cls._find_existing_agent_session(project)
+        except Exception:
+            cls._cleanup_agent_session_files(project, keep_batches=False)
+            return
+        if found is None:
+            return
+        _old_path, old_data = found
+        old_url = str(old_data.get("bridge_url") or "").strip()
+        old_token = str(old_data.get("token") or "")
+        if old_url:
+            try:
+                http_agent_request(
+                    old_url,
+                    "/agent/abort",
+                    old_token,
+                    method="POST",
+                    payload={},
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+        old_pid = old_data.get("pid")
+        if old_pid is not None:
+            try:
+                pid_int = int(old_pid)
+                if pid_int > 0 and not wait_pid_exit(pid_int, timeout=5.0):
+                    terminate_pid(pid_int)
+                    wait_pid_exit(pid_int, timeout=2.0)
+            except (TypeError, ValueError):
+                pass
+        cls._cleanup_agent_session_files(project, keep_batches=False)
 
     @staticmethod
     def _format_agent_pending_response(
@@ -1183,7 +1264,8 @@ class KoharuEngine:
 
         work_dir = self._agent_work_dir(project)
         work_dir.mkdir(parents=True, exist_ok=True)
-        batches_dir = work_dir / "agent_batches"
+        self._stop_existing_agent_session(project)
+        batches_dir = work_dir / KOHARU_AGENT_BATCHES_DIRNAME
         ready_file = work_dir / "koharu_agent_ready.json"
         if ready_file.is_file():
             try:
@@ -1192,6 +1274,8 @@ class KoharuEngine:
                 pass
 
         eff_port = self.bridge_port if bridge_port is None else int(bridge_port)
+        if eff_port > 0:
+            eff_port = pick_available_loopback_port(eff_port)
         eff_auto_launch = self.auto_launch if auto_launch is None else bool(auto_launch)
         eff_koharu_bin = koharu_bin if koharu_bin is not None else self.koharu_bin
         eff_cfg_path = koharu_config_path if koharu_config_path is not None else self.koharu_config_path
@@ -1222,6 +1306,7 @@ class KoharuEngine:
         }
 
         pid = spawn_koharu_agent_daemon(daemon_cfg, work_dir)
+        daemon_cfg_file = work_dir / "koharu_agent_daemon_config.json"
 
         ready_deadline = time.monotonic() + min(float(timeout_sec), 30.0)
         ready_info: Optional[dict[str, Any]] = None
@@ -1234,11 +1319,39 @@ class KoharuEngine:
                         break
                 except Exception:
                     pass
+            if not is_pid_alive(pid):
+                if ready_file.is_file():
+                    try:
+                        parsed = json.loads(ready_file.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("bridge_url"):
+                            ready_info = parsed
+                            break
+                    except Exception:
+                        pass
+                log_tail = self._read_daemon_log_tail(work_dir)
+                if daemon_cfg_file.is_file():
+                    try:
+                        daemon_cfg_file.unlink()
+                    except OSError:
+                        pass
+                detail = f" Log tail:\n{log_tail}" if log_tail else ""
+                raise RuntimeError(
+                    f"Koharu agent bridge daemon (pid={pid}) exited unexpectedly before becoming ready.{detail}"
+                )
             time.sleep(0.05)
 
         if ready_info is None:
+            terminate_pid(pid)
+            wait_pid_exit(pid, timeout=2.0)
+            if daemon_cfg_file.is_file():
+                try:
+                    daemon_cfg_file.unlink()
+                except OSError:
+                    pass
+            log_tail = self._read_daemon_log_tail(work_dir)
+            detail = f" Log tail:\n{log_tail}" if log_tail else ""
             raise RuntimeError(
-                f"Koharu agent bridge daemon (pid={pid}) did not become ready within timeout."
+                f"Koharu agent bridge daemon (pid={pid}) did not become ready within timeout.{detail}"
             )
 
         bridge_url = str(ready_info["bridge_url"])
@@ -1255,6 +1368,7 @@ class KoharuEngine:
             "target_lang": target_lang,
             "output_dir": str(output_dir) if output_dir else None,
             "batches_dir": str(batches_dir),
+            "timeout_sec": int(timeout_sec),
             "session_started_at": time.time(),
         }
         session_path = self._agent_session_path(project)
@@ -1262,7 +1376,7 @@ class KoharuEngine:
         tmp_session.write_text(json.dumps(session_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_session.replace(session_path)
 
-        wait_deadline = time.monotonic() + min(float(timeout_sec), 180.0)
+        wait_deadline = time.monotonic() + float(timeout_sec)
         last_resp: dict[str, Any] = {"status": "starting", "pending": None}
         while time.monotonic() < wait_deadline:
             last_resp = http_agent_request(bridge_url, "/agent/pending", token, method="GET", timeout=15.0)
@@ -1273,6 +1387,14 @@ class KoharuEngine:
                 return self._format_agent_pending_response(last_resp, session_data=session_data)
             time.sleep(0.05)
 
+        try:
+            http_agent_request(bridge_url, "/agent/abort", token, method="POST", payload={}, timeout=5.0)
+        except Exception:
+            pass
+        if not wait_pid_exit(pid, timeout=5.0):
+            terminate_pid(pid)
+            wait_pid_exit(pid, timeout=2.0)
+        self._cleanup_agent_session_files(project, keep_batches=False)
         raise TimeoutError(
             f"Timed out waiting for Koharu agent bridge first batch (last status={last_resp.get('status')})."
         )
@@ -1347,7 +1469,8 @@ class KoharuEngine:
                 "exported_files": [],
             }
 
-        wait_deadline = time.monotonic() + 180.0
+        wait_timeout = float(session_data.get("timeout_sec") or 600.0)
+        wait_deadline = time.monotonic() + wait_timeout
         while time.monotonic() < wait_deadline:
             after = http_agent_request(bridge_url, "/agent/pending", token, method="GET", timeout=15.0)
             nxt = after.get("pending")
@@ -1364,8 +1487,9 @@ class KoharuEngine:
 
     def get_agent_bridge_status(self, project: dict[str, Any]) -> dict[str, Any]:
         """Query live Koharu agent bridge daemon status."""
-        session_path = self._agent_session_path(project)
-        if not session_path.is_file():
+        found = self._find_existing_agent_session(project)
+        if found is None:
+            session_path = self._agent_session_path(project)
             return {
                 "ok": True,
                 "engine": "koharu",
@@ -1382,7 +1506,7 @@ class KoharuEngine:
                 "session_file": str(session_path),
             }
 
-        session_data = json.loads(session_path.read_text(encoding="utf-8"))
+        session_path, session_data = found
         try:
             daemon_status = http_agent_request(
                 str(session_data["bridge_url"]),
@@ -1439,6 +1563,15 @@ class KoharuEngine:
             )
         except Exception:
             pass
+        pid = session_data.get("pid")
+        if pid is not None:
+            try:
+                pid_int = int(pid)
+                if pid_int > 0 and not wait_pid_exit(pid_int, timeout=5.0):
+                    terminate_pid(pid_int)
+                    wait_pid_exit(pid_int, timeout=2.0)
+            except (TypeError, ValueError):
+                pass
         self._cleanup_agent_session_files(project, keep_batches=False)
         return {
             "ok": True,

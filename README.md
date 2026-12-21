@@ -51,6 +51,8 @@ manga-translator-cli --json translate check-cdp --cdp-port 9333 --cdp-site auto
 manga-translator-cli --json pipeline run "D:\manga\ch01" --via cdp --cdp-site gemini --inpaint --preset chinese_png
 # 如需连接远程 CDP 调试端点（默认拒绝），需显式设置环境变量 MANGA_TRANSLATOR_ALLOW_REMOTE_CDP=1 并传入 --cdp-url
 # MANGA_TRANSLATOR_CDP_COOLDOWN 控制相邻 CDP 请求间的差值冷却（秒，默认 3-8；设为 0 禁用，或如 "5-10" 自定义区间）
+# MANGA_TRANSLATOR_CDP_MODEL / MANGA_TRANSLATOR_CDP_THINKING_LEVEL 控制 Gemini 网页端自动切换的模型与思考等级（默认 helium / low；设为 none/off/keep 可关闭）
+# MANGA_TRANSLATOR_CDP_THINKING_TIMEOUT 控制停留在 Thinking 占位态的最大等待秒数（默认 60；超时自动点停止并开新会话重试，设为 0 禁用）
 # 如需自定义站点 DOM 选择器，可复制 config/cdp_selectors.example.json 为 config/cdp_selectors.json
 
 # 3. 切换默认翻译通道（config/config.json -> agent_cli）
