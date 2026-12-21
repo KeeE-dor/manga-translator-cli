@@ -243,7 +243,7 @@ def _run_generic_engine_pipeline(
                 cdp_url=cdp_url,
                 cdp_site=cdp_site,
             )
-            eff_timeout = int(gemlatch_timeout_sec or 240)
+            eff_timeout = min(int(gemlatch_timeout_sec or 180), 180)
         elif mode == "gemlatch":
             translator = get_translator(
                 "gemlatch",

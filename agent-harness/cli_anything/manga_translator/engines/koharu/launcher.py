@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -318,6 +319,27 @@ class KoharuConfigOverlay:
         self.changed: bool = False
         self.restored: bool = False
         self._active: bool = False
+        self._atexit_registered: bool = False
+
+    def restore(self) -> None:
+        """Restore the original ``config.toml`` bytes (idempotent)."""
+        if not self._active:
+            return
+        try:
+            if self.existed and self.original_bytes is not None:
+                _atomic_write_bytes(self.config_path, self.original_bytes)
+            else:
+                if self.config_path.exists():
+                    self.config_path.unlink()
+            self.restored = True
+        finally:
+            self._active = False
+            if self._atexit_registered:
+                try:
+                    atexit.unregister(self.restore)
+                except Exception:
+                    pass
+                self._atexit_registered = False
 
     def __enter__(self) -> "KoharuConfigOverlay":
         if not self.enabled:
@@ -342,19 +364,12 @@ class KoharuConfigOverlay:
         self.changed = (not self.existed) or (patched_bytes != self.original_bytes)
         _atomic_write_bytes(self.config_path, patched_bytes)
         self._active = True
+        atexit.register(self.restore)
+        self._atexit_registered = True
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        if self._active:
-            try:
-                if self.existed and self.original_bytes is not None:
-                    _atomic_write_bytes(self.config_path, self.original_bytes)
-                else:
-                    if self.config_path.exists():
-                        self.config_path.unlink()
-                self.restored = True
-            finally:
-                self._active = False
+        self.restore()
         return False
 
 
@@ -503,10 +518,14 @@ def ensure_koharu_ready(
         if str(p or "").strip()
     ]
     cmd = [str(resolved_bin), *abs_image_paths]
+    launch_env = dict(os.environ)
+    if not launch_env.get("HF_ENDPOINT"):
+        launch_env["HF_ENDPOINT"] = "https://hf-mirror.com"
     subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=launch_env,
     )
 
     deadline = time.monotonic() + float(startup_timeout_sec)

@@ -199,7 +199,9 @@ SITE_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-_THINKING_PLACEHOLDERS = frozenset({"thinking...", "thinking", "思考中...", "思考中", "…", "..."})
+_THINKING_PLACEHOLDERS = frozenset(
+    {"thinking...", "thinking…", "thinking", "思考中...", "思考中…", "思考中", "…", "..."}
+)
 _AUTO_SITE_PRIORITY = ("gemini", "chatgpt", "deepseek", "claude", "aistudio", "qwen")
 
 _CAPTCHA_URL_MARKERS = ("/cdn-cgi/challenge-platform", "google.com/sorry", "/captcha")
