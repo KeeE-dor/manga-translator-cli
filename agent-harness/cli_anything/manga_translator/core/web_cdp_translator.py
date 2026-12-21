@@ -23,10 +23,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+from cli_anything.manga_translator.contracts.errors import MangaCliError
 from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
 
-class WebCdpError(RuntimeError):
+class WebCdpError(MangaCliError):
     """Structured error raised during CDP discovery or web-site automation."""
 
     def __init__(
@@ -37,10 +38,7 @@ class WebCdpError(RuntimeError):
         error: str = "cdp_error",
         details: Optional[dict[str, Any]] = None,
     ) -> None:
-        super().__init__(message)
-        self.exit_code = int(exit_code)
-        self.error = error
-        self.details = details or {}
+        super().__init__(message, exit_code=exit_code, error=error, details=details)
 
 
 SITE_PROFILES: dict[str, dict[str, Any]] = {

@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from cli_anything.manga_translator.contracts.errors import MangaCliError
 from cli_anything.manga_translator.core.glossary import (
     SessionGlossary,
     load_extract_glossary_default,
@@ -113,7 +114,7 @@ def _is_moderation_refusal(payload: Any) -> bool:
     return bool(_REFUSAL_PATTERN.search(str(payload)))
 
 
-class GemlatchError(RuntimeError):
+class GemlatchError(MangaCliError):
     """Structured error raised when GemLatch delegation cannot complete."""
 
     def __init__(
@@ -124,10 +125,7 @@ class GemlatchError(RuntimeError):
         error: str = "gemlatch_error",
         details: Optional[dict[str, Any]] = None,
     ) -> None:
-        super().__init__(message)
-        self.exit_code = int(exit_code)
-        self.error = error
-        self.details = details or {}
+        super().__init__(message, exit_code=exit_code, error=error, details=details)
 
 
 def check_gemlatch_health(port: int = 3006, timeout_sec: float = 5.0) -> dict[str, Any]:

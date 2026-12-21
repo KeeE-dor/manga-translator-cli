@@ -27,7 +27,7 @@ from cli_anything.manga_translator.core.engine_params import (
     reset_engine_config,
     save_engine_config,
 )
-from cli_anything.manga_translator.core.export import EXPORT_PRESETS
+from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS
 from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
 SECTION_LABELS: dict[str, tuple[str, str]] = {

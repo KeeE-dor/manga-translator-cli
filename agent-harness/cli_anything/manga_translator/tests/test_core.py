@@ -4898,6 +4898,123 @@ def test_cdp_anti_detection_recheck_fixes(tmp_path: Path, monkeypatch) -> None:
     assert e1["regions"][1]["translation"] == "晚安"
 
 
+def test_phase1_contracts_and_infra_layering() -> None:
+    import ast
+
+    from cli_anything.manga_translator.contracts.errors import MangaCliError
+    from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS as contracts_presets
+    from cli_anything.manga_translator.core.agent_daemon import EXPORT_PRESETS as daemon_presets
+    from cli_anything.manga_translator.core.api_translator import ApiTranslateError
+    from cli_anything.manga_translator.core.config_ui import EXPORT_PRESETS as ui_presets
+    from cli_anything.manga_translator.core.export import EXPORT_PRESETS as export_presets
+    from cli_anything.manga_translator.core.gemlatch_translator import GemlatchError
+    from cli_anything.manga_translator.core.glossary import SessionGlossary as core_glossary_cls
+    from cli_anything.manga_translator.core.session import _locked_save_json as session_locked_save
+    from cli_anything.manga_translator.core.web_cdp_translator import WebCdpError
+    from cli_anything.manga_translator.infra.file_lock import _locked_save_json as infra_locked_save
+    from cli_anything.manga_translator.infra.glossary import SessionGlossary as infra_glossary_cls
+    from cli_anything.manga_translator.infra.paths import (
+        deep_merge_dict as infra_deep_merge,
+        find_repo_root as infra_find_repo_root,
+    )
+    from cli_anything.manga_translator.utils.manga_backend import (
+        deep_merge_dict as backend_deep_merge,
+        find_repo_root as backend_find_repo_root,
+    )
+
+    pkg_root = Path(__file__).resolve().parent.parent
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+    forbidden_reverse_leaves = {
+        "export",
+        "manga_backend",
+        "manga_translator_cli",
+    }
+
+    def _collect_top_level_import_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_import_nodes(stmt.body))
+                nodes.extend(_collect_top_level_import_nodes(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_import_nodes(stmt.body))
+                nodes.extend(_collect_top_level_import_nodes(stmt.orelse))
+                nodes.extend(_collect_top_level_import_nodes(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_import_nodes(handler.body))
+        return nodes
+
+    def _extract_imported_modules(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for layer in ("contracts", "infra"):
+        layer_dir = pkg_root / layer
+        assert layer_dir.is_dir(), f"Missing {layer}/ directory"
+        py_files = sorted(layer_dir.glob("*.py"))
+        assert py_files, f"No python files found in {layer}/"
+
+        for py_file in py_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+            # 1. No heavy ML/CV or manga_translator.config imports at module top level
+            for imp_node in _collect_top_level_import_nodes(tree.body):
+                for mod_name in _extract_imported_modules(imp_node):
+                    for bad in forbidden_top_level:
+                        assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                            f"Forbidden top-level import {mod_name!r} in {layer}/{py_file.name}"
+                        )
+
+            # 2. No reverse imports of export / *_translator / manga_backend / manga_translator_cli anywhere
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for mod_name in _extract_imported_modules(node):
+                    segments = [seg for seg in mod_name.split(".") if seg]
+                    for seg in segments:
+                        assert seg not in forbidden_reverse_leaves, (
+                            f"Forbidden reverse import {mod_name!r} in {layer}/{py_file.name}"
+                        )
+                        if seg != "manga_translator":
+                            assert not seg.endswith("_translator"), (
+                                f"Forbidden reverse translator import {mod_name!r} in {layer}/{py_file.name}"
+                            )
+
+    # 3. Unified error hierarchy
+    assert issubclass(GemlatchError, MangaCliError)
+    assert issubclass(WebCdpError, MangaCliError)
+    assert issubclass(ApiTranslateError, MangaCliError)
+
+    # 4. Old & new import paths resolve to identical objects
+    assert export_presets is contracts_presets
+    assert ui_presets is contracts_presets
+    assert daemon_presets is contracts_presets
+    assert backend_find_repo_root is infra_find_repo_root
+    assert backend_deep_merge is infra_deep_merge
+    assert core_glossary_cls is infra_glossary_cls
+    assert session_locked_save is infra_locked_save
+
+
 
 
 

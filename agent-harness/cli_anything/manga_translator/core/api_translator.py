@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from cli_anything.manga_translator.contracts.errors import MangaCliError
 from cli_anything.manga_translator.core.gemlatch_translator import (
     _REFUSAL_PATTERN,
     _build_subset_batch,
@@ -62,7 +63,7 @@ _RR_LOCK = threading.Lock()
 _RR_COUNTER: dict[str, int] = {}
 
 
-class ApiTranslateError(RuntimeError):
+class ApiTranslateError(MangaCliError):
     """Structured error raised by direct API translation calls."""
 
     def __init__(
@@ -74,11 +75,8 @@ class ApiTranslateError(RuntimeError):
         refusal: bool = False,
         details: Optional[dict[str, Any]] = None,
     ) -> None:
-        super().__init__(message)
-        self.error = error
-        self.exit_code = exit_code
+        super().__init__(message, exit_code=exit_code, error=error, details=details)
         self.refusal = refusal
-        self.details = details or {}
 
 
 @dataclass

@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Optional
 
+from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS
 from cli_anything.manga_translator.core.gemlatch_translator import (
     GemlatchError,
     _HARD_FATAL_EXIT_CODES,
@@ -65,44 +66,6 @@ from cli_anything.manga_translator.utils.manga_backend import (
     find_repo_root,
     run_backend_stage,
 )
-
-EXPORT_PRESETS: dict[str, dict[str, Any]] = {
-    "chinese_png": {
-        "name": "chinese_png",
-        "description": "Save rendered PNG files to <source_dir>/Chinese/.",
-        "save_to_chinese_dir": True,
-        "output_format": "png",
-        "inpaint_only": False,
-    },
-    "chinese_original": {
-        "name": "chinese_original",
-        "description": "Save rendered images in original extension to <source_dir>/Chinese/.",
-        "save_to_chinese_dir": True,
-        "output_format": None,
-        "inpaint_only": False,
-    },
-    "custom_png": {
-        "name": "custom_png",
-        "description": "Save rendered PNG files to an explicit --output-dir.",
-        "save_to_chinese_dir": False,
-        "output_format": "png",
-        "inpaint_only": False,
-    },
-    "custom_webp": {
-        "name": "custom_webp",
-        "description": "Save rendered WebP files to an explicit --output-dir.",
-        "save_to_chinese_dir": False,
-        "output_format": "webp",
-        "inpaint_only": False,
-    },
-    "inpaint_only": {
-        "name": "inpaint_only",
-        "description": "Erase text into manga_translator_work/inpainted/ without rendering text.",
-        "save_to_chinese_dir": False,
-        "output_format": None,
-        "inpaint_only": True,
-    },
-}
 
 
 def _select_image_paths(project: dict[str, Any], pages_spec: Optional[str]) -> tuple[list[int], list[str]]:

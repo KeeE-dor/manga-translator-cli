@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-from cli_anything.manga_translator.core.export import EXPORT_PRESETS
+from cli_anything.manga_translator.contracts.presets import EXPORT_PRESETS
 from cli_anything.manga_translator.core.gemlatch_translator import (
     append_gemlatch_log,
     create_gemlatch_log_path,
