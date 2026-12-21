@@ -1388,12 +1388,12 @@ class KoharuEngine:
             time.sleep(0.05)
 
         try:
-            http_agent_request(bridge_url, "/agent/abort", token, method="POST", payload={}, timeout=5.0)
+            http_agent_request(bridge_url, "/agent/abort", token, method="POST", payload={}, timeout=2.0)
         except Exception:
             pass
-        if not wait_pid_exit(pid, timeout=5.0):
+        if not wait_pid_exit(pid, timeout=1.5):
             terminate_pid(pid)
-            wait_pid_exit(pid, timeout=2.0)
+            wait_pid_exit(pid, timeout=1.0)
         self._cleanup_agent_session_files(project, keep_batches=False)
         raise TimeoutError(
             f"Timed out waiting for Koharu agent bridge first batch (last status={last_resp.get('status')})."

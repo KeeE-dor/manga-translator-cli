@@ -2,12 +2,57 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from cli_anything.manga_translator.engines.registry import get_engine
 from cli_anything.manga_translator.translators.agent import translator as mtu_agent_translator
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, pid_int)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _koharu_session_alive(session_path: Path) -> bool:
+    try:
+        data = json.loads(session_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        pid = data.get("pid")
+        if pid is None:
+            return True
+        return _is_pid_alive(int(pid))
+    except Exception:
+        return False
 
 
 def _project_work_dir(project: dict[str, Any]) -> Path:
@@ -23,13 +68,26 @@ def _project_work_dir(project: dict[str, Any]) -> Path:
 def _resolve_session_engine(project: dict[str, Any]) -> str:
     work_dir = _project_work_dir(project)
     koharu_session_path = work_dir / "koharu_agent_session.json"
-    if koharu_session_path.is_file():
+    mtu_session_path = work_dir / "agent_session.json"
+    has_koharu = koharu_session_path.is_file()
+    has_mtu = mtu_session_path.is_file()
+
+    if has_koharu and not has_mtu:
         return "koharu"
-    session_path = work_dir / "agent_session.json"
-    if not session_path.is_file():
+    if has_koharu and has_mtu:
+        if not _koharu_session_alive(koharu_session_path):
+            pass  # Fall through to active MTU / legacy session
+        else:
+            try:
+                if koharu_session_path.stat().st_mtime >= mtu_session_path.stat().st_mtime:
+                    return "koharu"
+            except OSError:
+                return "koharu"
+
+    if not has_mtu:
         return "mtu"
     try:
-        data = json.loads(session_path.read_text(encoding="utf-8"))
+        data = json.loads(mtu_session_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             eng = str(data.get("engine") or "mtu").strip().lower()
             return eng or "mtu"

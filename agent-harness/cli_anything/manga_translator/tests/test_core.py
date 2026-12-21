@@ -7774,6 +7774,8 @@ def test_koharu_agent_daemon_early_crash_fails_fast_and_cleans_config(tmp_path: 
 
 def test_agent_router_koharu_and_mtu_session_isolation(tmp_path: Path) -> None:
     """Phase D2: koharu_agent_session.json and MTU agent_session.json stay isolated and route cleanly."""
+    import os
+
     from cli_anything.manga_translator.engines.koharu.engine import KoharuEngine
     from cli_anything.manga_translator.pipeline import agent_router
 
@@ -7793,13 +7795,17 @@ def test_agent_router_koharu_and_mtu_session_isolation(tmp_path: Path) -> None:
     mtu_session.write_text(json.dumps({"engine": "mtu", "batch": 1}), encoding="utf-8")
     assert agent_router._resolve_session_engine(proj) == "mtu"
 
-    # 2. Koharu session coexists -> routes to koharu without touching MTU session
+    # 2. Live Koharu session coexists -> routes to koharu without touching MTU session
     koharu_session = work_dir / "koharu_agent_session.json"
     koharu_batches = work_dir / "koharu_agent_batches"
     koharu_batches.mkdir(parents=True, exist_ok=True)
     (koharu_batches / "page_1.tsv").write_text("#P0\n0\thi\n", encoding="utf-8")
-    koharu_session.write_text(json.dumps({"engine": "koharu", "pid": 123}), encoding="utf-8")
+    koharu_session.write_text(json.dumps({"engine": "koharu", "pid": os.getpid()}), encoding="utf-8")
     assert agent_router._resolve_session_engine(proj) == "koharu"
+
+    # 2b. Stale Koharu session (dead PID) does NOT shadow an active MTU session
+    koharu_session.write_text(json.dumps({"engine": "koharu", "pid": 99999999}), encoding="utf-8")
+    assert agent_router._resolve_session_engine(proj) == "mtu"
 
     # 3. Koharu cleanup removes only koharu files and preserves MTU session + batches
     KoharuEngine._cleanup_agent_session_files(proj, keep_batches=False)
