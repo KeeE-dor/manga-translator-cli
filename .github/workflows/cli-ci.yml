@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "agent-harness/**"
+      - "koharu-harness/**"
       - "manga_translator/**"
       - "pyproject.toml"
       - "skills/**"
@@ -15,6 +16,7 @@ on:
     branches: [main]
     paths:
       - "agent-harness/**"
+      - "koharu-harness/**"
       - "manga_translator/**"
       - "pyproject.toml"
       - "skills/**"
@@ -41,13 +43,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest pyyaml pydantic pillow numpy opencv-python-headless
           python -m pip install -e ./agent-harness
+          python -m pip install -e ./koharu-harness
 
       - name: Run CLI core unit tests
         run: |
-          python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py -v
+          python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py koharu-harness/cli_anything/koharu/tests/test_core.py koharu-harness/cli_anything/koharu/tests/test_full_e2e.py -v
 
       - name: Smoke test CLI doctor and help
         run: |
           manga-translator-cli --help
+          cli-anything-koharu --help
           manga-translator-cli --json doctor --no-gemlatch --no-api
           manga-translator-cli --json config list-params --section detector

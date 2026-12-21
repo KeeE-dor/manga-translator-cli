@@ -38,7 +38,7 @@ Koharu deserializes tool arguments with `#[serde(deny_unknown_fields)]`. Every p
 - WebP images: `{"images": {"webp": {"quality": 95}}}`
 - AVIF images: `{"images": {"avif": {"quality": 95}}}`
 - JXL images: `{"images": {"jxl": {"quality": 95}}}`
-- Photoshop PSD: `{"psd": {"background": "Background", "cleanup": "Cleanup", "translation": "Translation"}}`
+- Photoshop PSD: `{"psd": {"background": "Background", "cleanup": "Cleanup", "outline": "Outline"}}`
 - CBZ archive: `{"cbz": "png"}`
 - PDF document: `"pdf"`
 
@@ -60,7 +60,7 @@ Koharu deserializes tool arguments with `#[serde(deny_unknown_fields)]`. Every p
 4. **Inspect or edit extracted blocks**:
    ```bash
    cli-anything-koharu --json page blocks <page_id>
-   cli-anything-koharu --json edit apply --label "Fix line" --ops-json '[{"op":"set_translation","layer":"b1","translation":"你好"}]'
+   cli-anything-koharu --json edit apply --label "Fix line" --ops-json '[{"op":"set_text","layer":"b1","text":"你好"}]'
    ```
 5. **Render visual preview & export**:
    ```bash

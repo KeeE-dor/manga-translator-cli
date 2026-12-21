@@ -406,7 +406,7 @@ def test_page_get_and_recursive_extract_page_blocks() -> None:
         layer = get_layer(client, "b1")
         assert layer["id"] == "b1"
 
-        edit_res = apply_ops(client, "Fix typo", [{"op": "set_translation", "layer": "b1", "translation": "早上好"}])
+        edit_res = apply_ops(client, "Fix typo", [{"op": "set_text", "layer": "b1", "text": "早上好"}])
         assert edit_res == {"applied": 1, "label": "Fix typo"}
 
 
@@ -418,9 +418,11 @@ def test_export_format_builders_and_export_pages(tmp_path: Path) -> None:
     assert build_export_format("webp", quality=90) == {"images": {"webp": {"quality": 90}}}
     assert build_export_format("avif", quality=80) == {"images": {"avif": {"quality": 80}}}
     assert build_export_format("jxl", quality=92) == {"images": {"jxl": {"quality": 92}}}
-    assert build_export_format("psd") == {
-        "psd": {"background": "Background", "cleanup": "Cleanup", "translation": "Translation"}
+    psd_fmt = build_export_format("psd")
+    assert psd_fmt == {
+        "psd": {"background": "Background", "cleanup": "Cleanup", "outline": "Outline"}
     }
+    assert "translation" not in psd_fmt["psd"]
     assert build_export_format("cbz") == {"cbz": "png"}
     assert build_export_format("pdf") == "pdf"
 
@@ -513,7 +515,7 @@ def test_click_cli_json_all_subcommands(tmp_path: Path) -> None:
         assert res.exit_code == 0, res.output
         assert json.loads(res.output)["result"]["unloaded"] is True
 
-        ops_json = json.dumps([{"op": "set_translation", "layer": "b1", "translation": "你好"}])
+        ops_json = json.dumps([{"op": "set_text", "layer": "b1", "text": "你好"}])
         res = runner.invoke(cli, [*base, "edit", "apply", "--label", "CLI edit", "--ops-json", ops_json])
         assert res.exit_code == 0, res.output
         assert json.loads(res.output)["ops_count"] == 1

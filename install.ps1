@@ -122,6 +122,7 @@ Write-Host "Using uv: $UvExe" -ForegroundColor Green
 $VenvDir = Join-Path $RepoRoot ".venv"
 $PythonExe = Join-Path $VenvDir "Scripts\python.exe"
 $HarnessDir = Join-Path $RepoRoot "agent-harness"
+$KoharuHarnessDir = Join-Path $RepoRoot "koharu-harness"
 
 if (-not $CliOnly) {
     Write-Step "2/4 Syncing Python 3.12 environment with uv (group=$Backend)"
@@ -131,12 +132,18 @@ if (-not $CliOnly) {
     }
     Invoke-Checked $UvExe $SyncArgs
     Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "--no-deps", "-e", $HarnessDir)
+    if (Test-Path -LiteralPath $KoharuHarnessDir) {
+        Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "--no-deps", "-e", $KoharuHarnessDir)
+    }
 } else {
     Write-Step "2/4 Creating lightweight CLI-only Python 3.12 environment"
     if (-not (Test-Path -LiteralPath $VenvDir)) {
         Invoke-Checked $UvExe @("venv", "--python", "3.12", $VenvDir)
     }
     Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "pyyaml", "pillow", "numpy", "opencv-python-headless", "-e", $HarnessDir)
+    if (Test-Path -LiteralPath $KoharuHarnessDir) {
+        Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "-e", $KoharuHarnessDir)
+    }
 }
 
 # 3. Initialize config/config.json without overwriting existing config

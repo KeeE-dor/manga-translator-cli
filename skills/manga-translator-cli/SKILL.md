@@ -64,16 +64,20 @@ manga-translator-cli --json pipeline run "<dir>" --via api --inpaint --preset ch
 
 ## Koharu 0.127.x Engine (`--engine koharu`)
 
-Uses `cli-anything-koharu` over Koharu's local Streamable HTTP MCP endpoint (default `http://127.0.0.1:7878/mcp`):
+Uses `cli-anything-koharu` over Koharu's local Streamable HTTP MCP endpoint (default `http://127.0.0.1:7878/mcp`; installed automatically by `install.ps1` or manually via `pip install -e ./koharu-harness`):
 
-- **`bridge` mode (default)**: Starts a loopback-only OpenAI-compatible bridge on `http://127.0.0.1:18787/v1` (model ID `manga-translator-bridge`) so Koharu's native `detect -> recognize -> inpaint -> translate` pipeline and native Placement engine call back into `--via cdp|gemlatch|api|cmd`. Configure Koharu's OpenAI-compatible provider with Base URL `http://127.0.0.1:18787/v1` and model `manga-translator-bridge`.
-- **`external` mode**: Orchestrates Koharu stage-by-stage via MCP (`extract -> translate -> edit -> inpaint -> export`).
+- **`bridge` mode (default)**: Reuses Koharu's native translation prompts and Placement layout engine by starting a loopback-only OpenAI-compatible bridge on `http://127.0.0.1:18787/v1` (model ID `manga-translator-bridge`) that forwards requests to `--via cdp|gemlatch|api|cmd`.
+- **`builtin` mode (`--via builtin`)**: Runs Koharu's native `detect -> recognize -> [inpaint] -> translate` pipeline directly using Koharu's own configured LLM without starting a local bridge or modifying `~/.koharu/config.toml`.
+- **`external` mode (`--koharu-mode external`)**: Orchestrates Koharu stage-by-stage externally via MCP using single-batch Compact TSV (`extract -> translate -> edit -> inpaint -> export`).
 
 ```bash
-# Bridge mode (recommended: preserves Koharu native placement)
+# Bridge mode (recommended: preserves Koharu native prompts and Placement)
 manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode bridge --koharu-bridge-port 18787 --via cdp --cdp-site gemini --inpaint --preset chinese_png
 
-# External stage-by-stage mode
+# Builtin mode (uses Koharu's own configured LLM directly)
+manga-translator-cli --json pipeline run "<dir>" --engine koharu --via builtin --inpaint --preset chinese_png
+
+# External stage-by-stage mode (single-batch Compact TSV)
 manga-translator-cli --json pipeline run "<dir>" --engine koharu --koharu-mode external --koharu-mcp-url http://127.0.0.1:7878/mcp --via cdp --inpaint --preset chinese_png
 
 # Standalone Koharu MCP CLI

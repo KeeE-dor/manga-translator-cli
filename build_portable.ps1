@@ -199,6 +199,7 @@ foreach ($exeName in @("manga-translator-cli.exe", "manga-translator-ui-cli.exe"
 # Write relative .pth and sitecustomize.py so portable python works from any folder
 Write-Utf8NoBom -Path (Join-Path $sitePackages "manga_portable.pth") -Content @"
 ..\..\..\app\agent-harness
+..\..\..\app\koharu-harness
 ..\..\..\app
 "@
 
@@ -222,6 +223,7 @@ New-Item -ItemType Directory -Path $StageApp -Force | Out-Null
 
 $codeDirs = @(
     "agent-harness",
+    "koharu-harness",
     "manga_translator"
 )
 foreach ($d in $codeDirs) {
@@ -347,7 +349,7 @@ $cliBatContent = @'
 setlocal
 set "PORTABLE_ROOT=%~dp0"
 set "MANGA_TRANSLATOR_ROOT=%PORTABLE_ROOT%app"
-set "PYTHONPATH=%PORTABLE_ROOT%app\agent-harness;%PORTABLE_ROOT%app;%PYTHONPATH%"
+set "PYTHONPATH=%PORTABLE_ROOT%app\agent-harness;%PORTABLE_ROOT%app\koharu-harness;%PORTABLE_ROOT%app;%PYTHONPATH%"
 set "HF_ENDPOINT=https://hf-mirror.com"
 set "PYTHONUTF8=1"
 set "PATH=%PORTABLE_ROOT%python;%PORTABLE_ROOT%python\Library\bin;%PORTABLE_ROOT%python\Scripts;%PATH%"

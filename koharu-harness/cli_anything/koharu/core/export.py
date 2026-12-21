@@ -50,7 +50,7 @@ def build_export_format(fmt: str, quality: int = 95) -> str | dict[str, Any]:
             "psd": {
                 "background": "Background",
                 "cleanup": "Cleanup",
-                "translation": "Translation",
+                "outline": "Outline",
             }
         }
     if normalized == "cbz":

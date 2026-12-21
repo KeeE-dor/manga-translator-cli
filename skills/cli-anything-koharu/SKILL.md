@@ -49,7 +49,7 @@ cli-anything-koharu --json layer get <layer_id>
 
 ### 5. Apply Atomic Edits
 ```bash
-cli-anything-koharu --json edit apply --label "Update translation" --ops-json '[{"op":"set_translation","layer":"b1","translation":"你好"}]'
+cli-anything-koharu --json edit apply --label "Update translation" --ops-json '[{"op":"set_text","layer":"b1","text":"你好"}]'
 ```
 
 ### 6. Render Preview & Export
@@ -58,7 +58,7 @@ cli-anything-koharu --json edit apply --label "Update translation" --ops-json '[
 cli-anything-koharu --json page view <page_id> --out preview.jpg
 cli-anything-koharu --json page view <page_id> --out raw.jpg --original
 
-# Export to png, jpeg, webp, avif, jxl, psd, cbz, or pdf
+# Export to png, jpeg, webp, avif, jxl, psd (background/cleanup/outline layers), cbz, or pdf
 cli-anything-koharu --json export "C:\manga\ch01_out" --format png
 cli-anything-koharu --json export "C:\manga\ch01_out" --format jpeg --quality 92
 cli-anything-koharu --json export "C:\manga\ch01_out" --format psd
