@@ -197,6 +197,8 @@ def _run_generic_engine_pipeline(
     koharu_mode: str = "bridge",
     koharu_bridge_port: int = 18787,
     multimodal: bool = False,
+    koharu_bin: Optional[str] = None,
+    koharu_auto_launch: bool = True,
     config_overrides: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
@@ -301,6 +303,9 @@ def _run_generic_engine_pipeline(
             bridge_port=koharu_bridge_port,
             timeout_sec=timeout_sec,
             log_path=create_gemlatch_log_path(prefix="koharu_bridge"),
+            target_lang=target_lang,
+            auto_launch=koharu_auto_launch,
+            koharu_bin=koharu_bin,
         )
         if isinstance(bridge_summary, dict):
             bridge_summary.setdefault("via", mode)
@@ -553,15 +558,26 @@ def run_pipeline(
     engine: str = "mtu",
     idle_flush_sec: Optional[float] = None,
     koharu_mcp_url: Optional[str] = None,
+    koharu_bin: Optional[str] = None,
+    koharu_auto_launch: bool = True,
     koharu_mode: str = "bridge",
     koharu_bridge_port: int = 18787,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     engine_backend = resolve_engine_backend(engine)
     engine_key = str(engine or "mtu").strip().lower()
-    if engine_key != "mtu" and koharu_mcp_url:
+    if engine_key != "mtu" and (koharu_mcp_url or koharu_bin or not koharu_auto_launch):
         try:
-            engine_backend = resolve_engine_backend(engine, mcp_url=koharu_mcp_url)
+            _ek: dict[str, Any] = {"auto_launch": bool(koharu_auto_launch)}
+            if koharu_mcp_url:
+                _ek["mcp_url"] = koharu_mcp_url
+            if koharu_bin:
+                _ek["koharu_bin"] = koharu_bin
+            try:
+                engine_backend = resolve_engine_backend(engine, **_ek)
+            except TypeError:
+                if koharu_mcp_url:
+                    engine_backend = resolve_engine_backend(engine, mcp_url=koharu_mcp_url)
         except TypeError:
             pass
 
@@ -586,6 +602,8 @@ def run_pipeline(
             engine_backend=engine_backend,
             koharu_mode=koharu_mode,
             koharu_bridge_port=koharu_bridge_port,
+            koharu_bin=koharu_bin,
+            koharu_auto_launch=koharu_auto_launch,
             multimodal=multimodal,
             mode=mode,
             target_lang=target_lang,

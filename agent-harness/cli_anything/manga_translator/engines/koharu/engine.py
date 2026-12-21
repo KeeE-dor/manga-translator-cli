@@ -11,6 +11,11 @@ from cli_anything.manga_translator.contracts.models import (
     HealthStatus,
     TextBlock,
 )
+from cli_anything.manga_translator.engines.koharu.launcher import (
+    KoharuConfigOverlay,
+    ensure_koharu_ready,
+    is_default_koharu_mcp_url,
+)
 from cli_anything.manga_translator.engines.koharu.openai_bridge import (
     DEFAULT_KOHARU_BRIDGE_PORT,
     KoharuOpenAiBridge,
@@ -145,6 +150,8 @@ class KoharuSession:
         *,
         timeout_sec: float = 3600.0,
         client: Optional[Any] = None,
+        koharu_bin: Optional[str] = None,
+        auto_launch: bool = True,
     ) -> None:
         self._core = _load_koharu_core()
         self.mcp_url: str = str(mcp_url or DEFAULT_KOHARU_MCP_URL)
@@ -154,6 +161,8 @@ class KoharuSession:
             if client is not None
             else self._core["KoharuMcpClient"](self.mcp_url, timeout_sec=min(self.timeout_sec, 120.0))
         )
+        self.koharu_bin: Optional[str] = koharu_bin
+        self.auto_launch: bool = bool(auto_launch)
         self.image_to_page_id: dict[str, Any] = {}
         self.project_imported: bool = False
         self._blocks_cache: dict[str, list[TextBlock]] = {}
@@ -177,7 +186,21 @@ class KoharuSession:
         extract_page_ids = self._core["extract_page_ids"]
         import_paths = self._core["import_paths"]
 
-        proj_before = get_project(self.client)
+        try:
+            proj_before = get_project(self.client)
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if self.auto_launch and ("no project" in err_msg or "connect" in err_msg or "unreachable" in err_msg):
+                ensure_koharu_ready(
+                    self.client,
+                    [norm],
+                    koharu_bin=Path(self.koharu_bin) if self.koharu_bin else None,
+                    restart_for_config=False,
+                    startup_timeout_sec=min(self.timeout_sec, 45.0),
+                )
+                proj_before = get_project(self.client)
+            else:
+                raise
         matched, before_ids = _match_project_pages(proj_before, [norm], extract_page_ids)
         if norm in matched:
             self.image_to_page_id[norm] = matched[norm]
@@ -377,6 +400,9 @@ class KoharuEngine:
         timeout_sec: float = 60.0,
         bridge_port: int = DEFAULT_KOHARU_BRIDGE_PORT,
         mode: str = "bridge",
+        koharu_bin: Optional[str] = None,
+        auto_launch: bool = True,
+        auto_configure_bridge: bool = True,
     ) -> None:
         self.mcp_url: str = str(
             mcp_url or os.environ.get("KOHARU_MCP_URL") or DEFAULT_KOHARU_MCP_URL
@@ -384,6 +410,9 @@ class KoharuEngine:
         self.timeout_sec: float = float(timeout_sec)
         self.bridge_port: int = int(bridge_port)
         self.mode: str = str(mode or "bridge").strip().lower()
+        self.koharu_bin: Optional[str] = koharu_bin
+        self.auto_launch: bool = bool(auto_launch)
+        self.auto_configure_bridge: bool = bool(auto_configure_bridge)
 
     def capabilities(self) -> EngineCapabilities:
         return self.CAPABILITIES
@@ -450,7 +479,12 @@ class KoharuEngine:
         config_overrides: Optional[dict[str, Any]] = None,
         timeout_sec: int = 3600,
     ) -> KoharuSession:
-        return KoharuSession(self.mcp_url, timeout_sec=float(timeout_sec))
+        return KoharuSession(
+            self.mcp_url,
+            timeout_sec=float(timeout_sec),
+            koharu_bin=self.koharu_bin,
+            auto_launch=self.auto_launch,
+        )
 
     def run_stage(
         self,
@@ -523,6 +557,11 @@ class KoharuEngine:
         bridge_port: Optional[int] = None,
         timeout_sec: int = 3600,
         log_path: Optional[Path] = None,
+        target_lang: str = "CHS",
+        auto_launch: Optional[bool] = None,
+        auto_configure_bridge: Optional[bool] = None,
+        koharu_bin: Optional[str] = None,
+        koharu_config_path: Optional[Path] = None,
     ) -> dict[str, Any]:
         """Run Koharu native pipeline with a local OpenAI-compatible translation bridge."""
         if not image_paths:
@@ -530,7 +569,15 @@ class KoharuEngine:
 
         core = _load_koharu_core()
         eff_port = self.bridge_port if bridge_port is None else int(bridge_port)
+        eff_auto_launch = self.auto_launch if auto_launch is None else bool(auto_launch)
+        eff_auto_configure = (
+            self.auto_configure_bridge
+            if auto_configure_bridge is None
+            else bool(auto_configure_bridge)
+        )
+        eff_koharu_bin = koharu_bin if koharu_bin is not None else self.koharu_bin
         norm_paths = [_norm_image_key(p) for p in image_paths]
+        is_default_endpoint = is_default_koharu_mcp_url(self.mcp_url)
 
         with KoharuOpenAiBridge(
             translate_fn=translate_fn,
@@ -543,90 +590,155 @@ class KoharuEngine:
                 self.mcp_url,
                 timeout_sec=min(float(timeout_sec), 120.0),
             )
-            client.health_check()
-            proj_before = core["get_project"](client)
-            matched_before, before_ids = _match_project_pages(
-                proj_before,
-                norm_paths,
-                core["extract_page_ids"],
-            )
-            missing_paths = [p for p in norm_paths if p not in matched_before]
-            imported_res: Any = None
-            if missing_paths:
-                imported_res = core["import_paths"](client, missing_paths)
-                proj_after = core["get_project"](client)
-                matched_after, after_ids = _match_project_pages(
-                    proj_after,
+
+            probe_reachable = False
+            probe_project_open = False
+            if eff_auto_launch or koharu_config_path is not None:
+                try:
+                    client.health_check()
+                    probe_reachable = True
+                    try:
+                        core["get_project"](client)
+                        probe_project_open = True
+                    except Exception:
+                        probe_project_open = False
+                except Exception:
+                    probe_reachable = False
+                    probe_project_open = False
+
+            # Guard: do not disturb an already-ready fake/custom MCP server on a non-default port.
+            if not is_default_endpoint and probe_reachable and probe_project_open:
+                overlay_enabled = bool(eff_auto_configure and koharu_config_path is not None)
+                should_launch = False
+            else:
+                overlay_enabled = bool(
+                    eff_auto_configure and (is_default_endpoint or koharu_config_path is not None)
+                )
+                should_launch = bool(eff_auto_launch)
+
+            auto_launch_info: dict[str, Any] = {
+                "launched": False,
+                "restarted": False,
+                "opened_via_cli": False,
+                "config_patched": False,
+                "config_restored": False,
+            }
+
+            with KoharuConfigOverlay(
+                config_path=koharu_config_path,
+                bridge_port=eff_port,
+                target_lang=target_lang,
+                enabled=overlay_enabled,
+            ) as overlay:
+                auto_launch_info["config_patched"] = bool(overlay.enabled and overlay.changed)
+                if should_launch:
+                    ready_info = ensure_koharu_ready(
+                        client,
+                        norm_paths,
+                        koharu_bin=Path(eff_koharu_bin) if eff_koharu_bin else None,
+                        restart_for_config=bool(overlay.enabled and overlay.changed),
+                        startup_timeout_sec=min(float(timeout_sec), 45.0),
+                    )
+                    auto_launch_info.update(ready_info)
+                else:
+                    client.health_check()
+
+                proj_before = core["get_project"](client)
+                matched_before, before_ids = _match_project_pages(
+                    proj_before,
                     norm_paths,
                     core["extract_page_ids"],
                 )
-            else:
-                matched_after = matched_before
-                after_ids = before_ids
 
-            before_set = set(before_ids)
-            new_ids = [pid for pid in after_ids if pid not in before_set]
-            new_iter = iter(new_ids)
-            target_page_ids: list[Any] = []
-            for p in norm_paths:
-                if p in matched_after:
-                    target_page_ids.append(matched_after[p])
+                imported_res: Any = None
+                if (
+                    auto_launch_info.get("opened_via_cli")
+                    and len(before_ids) >= len(norm_paths)
+                    and len(matched_before) < len(norm_paths)
+                ):
+                    missing_paths: list[str] = []
+                    matched_after = matched_before
+                    after_ids = before_ids
+                    target_page_ids: list[Any] = list(before_ids[-len(norm_paths):])
                 else:
-                    nxt = next(new_iter, None)
-                    if nxt is not None:
-                        target_page_ids.append(nxt)
-            if not target_page_ids:
-                target_page_ids = list(after_ids[-len(norm_paths):]) if after_ids else []
-            if not target_page_ids:
-                raise RuntimeError("Koharu project has no target pages after import.")
+                    missing_paths = [p for p in norm_paths if p not in matched_before]
+                    if missing_paths:
+                        imported_res = core["import_paths"](client, missing_paths)
+                        proj_after = core["get_project"](client)
+                        matched_after, after_ids = _match_project_pages(
+                            proj_after,
+                            norm_paths,
+                            core["extract_page_ids"],
+                        )
+                    else:
+                        matched_after = matched_before
+                        after_ids = before_ids
 
-            stages_list = ["detect", "recognize"] + (["inpaint"] if inpaint else []) + ["translate"]
-            run_res = core["run_stages"](
-                client,
-                stages_list,
-                target={"pages": target_page_ids},
-            )
-            run_id = run_res.get("run") if isinstance(run_res, dict) else None
-            wait_res: dict[str, Any] = {"run": run_id, "status": "done", "events": []}
-            if run_id is not None:
-                wait_res = core["wait_run"](client, run_id, timeout_sec=float(timeout_sec))
+                    before_set = set(before_ids)
+                    new_ids = [pid for pid in after_ids if pid not in before_set]
+                    new_iter = iter(new_ids)
+                    target_page_ids = []
+                    for p in norm_paths:
+                        if p in matched_after:
+                            target_page_ids.append(matched_after[p])
+                        else:
+                            nxt = next(new_iter, None)
+                            if nxt is not None:
+                                target_page_ids.append(nxt)
+                    if not target_page_ids:
+                        target_page_ids = list(after_ids[-len(norm_paths):]) if after_ids else []
+                if not target_page_ids:
+                    raise RuntimeError("Koharu project has no target pages after import.")
 
-            stage_summary: dict[str, Any] = {
-                "import": {
-                    "ok": True,
-                    "imported_count": len(missing_paths),
-                    "page_ids": list(target_page_ids),
-                    "result": imported_res,
-                },
-                "koharu_run": {
-                    "ok": True,
-                    "stages": stages_list,
-                    "run": run_id,
-                    "status": wait_res.get("status", "done"),
-                    "events_count": len(wait_res.get("events") or []),
-                },
-            }
-
-            if not no_render:
-                if output_dir:
-                    dest_dir = Path(output_dir).expanduser().resolve()
-                else:
-                    dest_dir = Path(norm_paths[0]).parent / "Chinese"
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                export_res = core["export_pages"](
+                stages_list = ["detect", "recognize"] + (["inpaint"] if inpaint else []) + ["translate"]
+                run_res = core["run_stages"](
                     client,
-                    dest_dir,
-                    fmt=output_format or "png",
-                    pages=target_page_ids,
+                    stages_list,
+                    target={"pages": target_page_ids},
                 )
-                stage_summary["export"] = {
-                    "ok": True,
-                    "output_dir": str(dest_dir),
-                    "format": output_format or "png",
-                    "page_ids": list(target_page_ids),
-                    "result": export_res,
+                run_id = run_res.get("run") if isinstance(run_res, dict) else None
+                wait_res: dict[str, Any] = {"run": run_id, "status": "done", "events": []}
+                if run_id is not None:
+                    wait_res = core["wait_run"](client, run_id, timeout_sec=float(timeout_sec))
+
+                stage_summary: dict[str, Any] = {
+                    "auto_launch": auto_launch_info,
+                    "import": {
+                        "ok": True,
+                        "imported_count": len(missing_paths),
+                        "page_ids": list(target_page_ids),
+                        "result": imported_res,
+                    },
+                    "koharu_run": {
+                        "ok": True,
+                        "stages": stages_list,
+                        "run": run_id,
+                        "status": wait_res.get("status", "done"),
+                        "events_count": len(wait_res.get("events") or []),
+                    },
                 }
 
+                if not no_render:
+                    if output_dir:
+                        dest_dir = Path(output_dir).expanduser().resolve()
+                    else:
+                        dest_dir = Path(norm_paths[0]).parent / "Chinese"
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    export_res = core["export_pages"](
+                        client,
+                        dest_dir,
+                        fmt=output_format or "png",
+                        pages=target_page_ids,
+                    )
+                    stage_summary["export"] = {
+                        "ok": True,
+                        "output_dir": str(dest_dir),
+                        "format": output_format or "png",
+                        "page_ids": list(target_page_ids),
+                        "result": export_res,
+                    }
+
+            auto_launch_info["config_restored"] = bool(overlay.restored) if overlay.enabled else True
             bridge_url = bridge.base_url
             bridge_stats = bridge.stats
 

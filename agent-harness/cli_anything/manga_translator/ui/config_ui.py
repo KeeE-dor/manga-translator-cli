@@ -86,6 +86,8 @@ FIELD_META_ZH: dict[str, tuple[str, str]] = {
     "agent_cli.koharu_mcp_url": ("Koharu MCP 地址", "Koharu 0.127.x 本地 Streamable HTTP MCP 端点，默认 http://127.0.0.1:7878/mcp"),
     "agent_cli.koharu_mode": ("Koharu 集成模式", "bridge（本地 OpenAI 兼容桥接，复用 Koharu 原生排版）或 external（逐阶段外部编排）"),
     "agent_cli.koharu_bridge_port": ("Koharu 桥接端口", "bridge 模式下本地 127.0.0.1 OpenAI 兼容桥接监听端口，默认 18787"),
+    "agent_cli.koharu_bin": ("Koharu 可执行文件", "koharu.exe 路径，留空自动探测常见安装目录或环境变量 KOHARU_BIN"),
+    "agent_cli.koharu_auto_launch": ("Koharu 自动拉起", "启用后自动覆写配置、拉起/重启 Koharu 并传入图片，结束时无条件恢复原配置"),
     # detector
     "detector.detector": ("检测模型", "气泡/文字框检测后端"),
     "detector.detection_size": ("检测分辨率", "检测前缩放到的目标尺寸，常用 1536 / 2048"),

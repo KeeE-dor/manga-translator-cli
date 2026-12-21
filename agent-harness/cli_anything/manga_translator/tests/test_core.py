@@ -6244,6 +6244,260 @@ def test_koharu_engine_bridge_and_external_pipeline(
     assert "--koharu-mcp-url" in help_res.output
     assert "--koharu-mode" in help_res.output
     assert "--koharu-bridge-port" in help_res.output
+    assert "--koharu-bin" in help_res.output
+    assert "--koharu-auto-launch" in help_res.output
+
+
+def test_koharu_launcher_config_overlay_and_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Koharu launcher helpers, TOML config overlay/restore, and MCP project auto-launch."""
+    import subprocess
+    import threading
+    import tomllib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    repo_root = Path(__file__).resolve().parents[4]
+    koharu_harness_dir = repo_root / "koharu-harness"
+    if koharu_harness_dir.is_dir() and str(koharu_harness_dir) not in sys.path:
+        sys.path.insert(0, str(koharu_harness_dir))
+
+    from cli_anything.koharu.core.mcp_client import KoharuMcpClient
+    from cli_anything.manga_translator.engines.koharu.launcher import (
+        KoharuConfigOverlay,
+        ensure_koharu_ready,
+        find_koharu_binary,
+        map_target_lang_to_bcp47,
+        patch_koharu_config_toml,
+    )
+
+    # 1. patch_koharu_config_toml preserves comments & unrelated sections and validates with tomllib
+    sample_toml = (
+        "# User Koharu config comment\n"
+        "[pipeline.detection]\n"
+        'detector = "comic-text-detector"\n'
+        "threshold = 0.5\n\n"
+        "[pipeline.translation]\n"
+        'instructions = "Keep honorifics"\n\n'
+        "[pipeline.translator]\n"
+        "# Keep translator extras\n"
+        'model = "openai/gpt-4o-mini"\n'
+        'target = "en"\n'
+        'instructions = "Natural manga style"\n'
+        "vision = true\n"
+        "reasoning = false\n\n"
+        "[typesetting]\n"
+        'font = "Noto Sans CJK SC"\n'
+        "font_size = 24\n"
+    )
+    patched = patch_koharu_config_toml(
+        sample_toml,
+        bridge_port=19876,
+        model_id="manga-translator-bridge",
+        target_lang="CHS",
+    )
+    assert "# User Koharu config comment" in patched
+    assert "# Keep translator extras" in patched
+    parsed = tomllib.loads(patched)
+    assert parsed["pipeline"]["detection"]["detector"] == "comic-text-detector"
+    assert parsed["pipeline"]["translation"]["instructions"] == "Keep honorifics"
+    assert parsed["typesetting"]["font"] == "Noto Sans CJK SC"
+    assert parsed["pipeline"]["translator"]["model"] == "openai-compatible/manga-translator-bridge"
+    assert parsed["pipeline"]["translator"]["target"] == "zh-CN"
+    assert parsed["pipeline"]["translator"]["instructions"] == "Natural manga style"
+    assert parsed["pipeline"]["translator"]["vision"] is True
+    assert parsed["pipeline"]["translator"]["reasoning"] is False
+    assert parsed["providers"]["openai-compatible"]["base_url"] == "http://127.0.0.1:19876/v1"
+
+    # 2. KoharuConfigOverlay restores exact bytes on normal exit and on exception, and deletes if absent
+    cfg_file = tmp_path / ".koharu" / "config.toml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = sample_toml.replace("\n", "\r\n").encode("utf-8")
+    cfg_file.write_bytes(original_bytes)
+
+    with KoharuConfigOverlay(
+        config_path=cfg_file,
+        bridge_port=19876,
+        target_lang="CHT",
+        enabled=True,
+    ) as overlay:
+        assert overlay.existed is True
+        assert overlay.changed is True
+        active_parsed = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+        assert active_parsed["pipeline"]["translator"]["target"] == "zh-TW"
+        assert active_parsed["providers"]["openai-compatible"]["base_url"] == "http://127.0.0.1:19876/v1"
+
+    assert overlay.restored is True
+    assert cfg_file.read_bytes() == original_bytes
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with KoharuConfigOverlay(
+            config_path=cfg_file,
+            bridge_port=19877,
+            target_lang="ENG",
+            enabled=True,
+        ) as exc_overlay:
+            assert tomllib.loads(cfg_file.read_text(encoding="utf-8"))["pipeline"]["translator"]["target"] == "en"
+            raise RuntimeError("boom")
+
+    assert exc_overlay.restored is True
+    assert cfg_file.read_bytes() == original_bytes
+
+    new_cfg_file = tmp_path / "fresh_home" / ".koharu" / "config.toml"
+    assert not new_cfg_file.exists()
+    with KoharuConfigOverlay(
+        config_path=new_cfg_file,
+        bridge_port=19878,
+        target_lang="CHS",
+        enabled=True,
+    ) as fresh_overlay:
+        assert fresh_overlay.existed is False
+        assert new_cfg_file.is_file()
+        fresh_parsed = tomllib.loads(new_cfg_file.read_text(encoding="utf-8"))
+        assert fresh_parsed["providers"]["openai-compatible"]["base_url"] == "http://127.0.0.1:19878/v1"
+    assert fresh_overlay.restored is True
+    assert not new_cfg_file.exists()
+
+    # 3. map_target_lang_to_bcp47 & find_koharu_binary
+    assert map_target_lang_to_bcp47("CHS") == "zh-CN"
+    assert map_target_lang_to_bcp47("zh_cn") == "zh-CN"
+    assert map_target_lang_to_bcp47("CHT") == "zh-TW"
+    assert map_target_lang_to_bcp47("zh-tw") == "zh-TW"
+    assert map_target_lang_to_bcp47("ENG") == "en"
+    assert map_target_lang_to_bcp47("JPN") == "ja"
+    assert map_target_lang_to_bcp47("KOR") == "ko"
+    assert map_target_lang_to_bcp47("fr-CA") == "fr-CA"
+    assert map_target_lang_to_bcp47("") == "zh-CN"
+
+    fake_bin_explicit = tmp_path / "explicit" / "koharu.exe"
+    fake_bin_explicit.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin_explicit.write_bytes(b"MZ")
+    fake_bin_env = tmp_path / "envbin" / "koharu.exe"
+    fake_bin_env.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin_env.write_bytes(b"MZ")
+
+    monkeypatch.setenv("KOHARU_BIN", str(fake_bin_env))
+    assert find_koharu_binary(str(fake_bin_explicit)) == fake_bin_explicit.resolve()
+    assert find_koharu_binary() == fake_bin_env.resolve()
+
+    # 4. ensure_koharu_ready transitions from 'no project is open' to ready via mocked Popen
+    img1 = tmp_path / "001.png"
+    img1.write_bytes(b"\x89PNG\r\n\x1a\n")
+    state = {"project_open": False, "pages": []}
+    launched_cmds: list[list[str]] = []
+
+    class _TransitionHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_rpc(self, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Mcp-Session-Id", "sess-launcher-test")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            req_id = req.get("id")
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "initialize":
+                self._send_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "serverInfo": {"name": "koharu", "version": "0.127.2"},
+                            "capabilities": {"tools": {}},
+                        },
+                    }
+                )
+                return
+            if method == "tools/list":
+                self._send_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": [{"name": "get_project"}]},
+                    }
+                )
+                return
+            if method == "tools/call":
+                params = req.get("params") or {}
+                if params.get("name") == "get_project":
+                    if not state["project_open"]:
+                        self._send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "isError": True,
+                                    "content": [{"type": "text", "text": "no project is open"}],
+                                },
+                            }
+                        )
+                        return
+                    self._send_rpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": json.dumps({"pages": state["pages"]}, ensure_ascii=False),
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                    return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TransitionHandler)
+    mcp_port = int(server.server_address[1])
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+        launched_cmds.append(list(cmd))
+        state["project_open"] = True
+        state["pages"] = [{"id": "page_1", "path": str(img1.resolve())}]
+
+        class _DummyProc:
+            pid = 43210
+
+        return _DummyProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    try:
+        client = KoharuMcpClient(f"http://127.0.0.1:{mcp_port}/mcp", timeout_sec=5.0)
+        res = ensure_koharu_ready(
+            client,
+            [str(img1)],
+            koharu_bin=fake_bin_explicit,
+            restart_for_config=False,
+            startup_timeout_sec=5.0,
+            poll_interval_sec=0.05,
+        )
+        assert res["launched"] is True
+        assert res["restarted"] is False
+        assert res["opened_via_cli"] is True
+        assert res["page_count"] == 1
+        assert len(launched_cmds) == 1
+        assert launched_cmds[0] == [str(fake_bin_explicit.resolve()), str(img1.resolve())]
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
 
 
 

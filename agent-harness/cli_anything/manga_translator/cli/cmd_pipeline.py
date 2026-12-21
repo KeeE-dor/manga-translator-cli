@@ -106,6 +106,17 @@ def pipeline() -> None:
     show_default=True,
     help="Local 127.0.0.1 port for Koharu OpenAI-compatible translation bridge.",
 )
+@click.option(
+    "--koharu-bin",
+    default=None,
+    help="Path to koharu.exe binary (defaults to agent_cli.koharu_bin, KOHARU_BIN, or auto-detection).",
+)
+@click.option(
+    "--koharu-auto-launch/--no-koharu-auto-launch",
+    default=True,
+    show_default=True,
+    help="Automatically launch/restart Koharu with input images and temporarily overlay ~/.koharu/config.toml.",
+)
 @add_engine_param_options
 @_PASS_STATE
 @_handle_errors
@@ -156,6 +167,8 @@ def pipeline_run(
     koharu_mcp_url: Optional[str],
     koharu_mode: str,
     koharu_bridge_port: int,
+    koharu_bin: Optional[str],
+    koharu_auto_launch: bool,
     **engine_kwargs: Any,
 ) -> None:
     """Execute the full automated manga translation workflow."""
@@ -241,6 +254,8 @@ def pipeline_run(
     koharu_mcp_url = _pick("koharu_mcp_url", koharu_mcp_url)
     koharu_mode = str(_pick("koharu_mode", koharu_mode))
     koharu_bridge_port = int(_pick("koharu_bridge_port", koharu_bridge_port))
+    koharu_bin = _pick("koharu_bin", koharu_bin)
+    koharu_auto_launch = bool(_pick("koharu_auto_launch", koharu_auto_launch))
 
     proj = _require_or_auto_project(state, inputs)
     if effective_via == "cdp":
@@ -302,6 +317,8 @@ def pipeline_run(
         koharu_mcp_url=koharu_mcp_url,
         koharu_mode=koharu_mode,
         koharu_bridge_port=koharu_bridge_port,
+        koharu_bin=koharu_bin,
+        koharu_auto_launch=koharu_auto_launch,
     )
     stages_keys = list((res.get("stages") or {}).keys())
     extra = f"status={res['status']}" if "status" in res else f"stages={stages_keys}"
