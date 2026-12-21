@@ -22,7 +22,10 @@ def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str,
 
 def _is_repo_root(candidate: Path) -> bool:
     """Return True when ``candidate`` looks like the manga-translator-cli root."""
-    return (candidate / "manga_translator" / "manga_translator.py").is_file()
+    return (candidate / "manga_translator" / "manga_translator.py").is_file() or (
+        (candidate / "agent-harness/cli_anything/manga_translator/__main__.py").is_file()
+        and (candidate / "config/config-example.json").is_file()
+    )
 
 
 def _walk_up_for_repo_root(origin: Path) -> Optional[Path]:
@@ -50,7 +53,7 @@ def find_repo_root(start_dir: Optional[str] = None) -> Path:
         if _is_repo_root(candidate):
             return candidate
         raise RuntimeError(
-            f"MANGA_TRANSLATOR_HOME={candidate} does not contain manga_translator/manga_translator.py"
+            f"MANGA_TRANSLATOR_HOME={candidate} does not contain an engine or CLI bundle root"
         )
 
     search_origins: list[Path] = []

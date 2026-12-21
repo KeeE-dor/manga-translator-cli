@@ -39,7 +39,10 @@ param(
     [ValidateSet("", "cu130", "cu126", "cu124", "cu121", "cpu")]
     [string]$CudaVersion = "",
     [bool]$UseMirror = $true,
-    [switch]$CliOnly
+    [switch]$CliOnly,
+    [ValidateSet("Full", "MTU", "Koharu", "Lite")]
+    [string]$EngineProfile = "Full",
+    [switch]$ShowPlan
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +78,13 @@ if ($CudaVersion -and -not $PSBoundParameters.ContainsKey("Backend")) {
 }
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $RepoRoot "engine_profile.ps1")
+if ($CliOnly) {
+    if ($PSBoundParameters.ContainsKey("EngineProfile")) { throw "Use either -CliOnly or -EngineProfile." }
+    $EngineProfile = "Koharu"
+}
+$components = Get-MangaEngineProfile -Name $EngineProfile
+if ($ShowPlan) { $components | ConvertTo-Json -Compress; return }
 Set-Location $RepoRoot
 
 Write-Host "manga-translator-cli Windows Installer (KeeE-dor/manga-translator-cli)" -ForegroundColor Green
@@ -119,12 +129,13 @@ if (-not $UvCmd) {
 Write-Host "Using uv: $UvExe" -ForegroundColor Green
 
 # 2. Sync locked Python 3.12 environment & install manga-translator-cli
-$VenvDir = Join-Path $RepoRoot ".venv"
+$EnvName = if ($CliOnly -or $components.MTU) { ".venv" } else { (".venv-" + $EngineProfile.ToLowerInvariant()) }
+$VenvDir = Join-Path $RepoRoot $EnvName
 $PythonExe = Join-Path $VenvDir "Scripts\python.exe"
 $HarnessDir = Join-Path $RepoRoot "agent-harness"
 $KoharuHarnessDir = Join-Path $RepoRoot "koharu-harness"
 
-if (-not $CliOnly) {
+if ($components.MTU) {
     Write-Step "2/4 Syncing Python 3.12 environment with uv (group=$Backend)"
     $SyncArgs = @("sync", "--python", "3.12", "--no-default-groups", "--group", $Backend)
     if (Test-Path -LiteralPath (Join-Path $RepoRoot "uv.lock")) {
@@ -132,7 +143,7 @@ if (-not $CliOnly) {
     }
     Invoke-Checked $UvExe $SyncArgs
     Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "--no-deps", "-e", $HarnessDir)
-    if (Test-Path -LiteralPath $KoharuHarnessDir) {
+    if ($components.Koharu) {
         Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "--no-deps", "-e", $KoharuHarnessDir)
     }
 } else {
@@ -141,7 +152,7 @@ if (-not $CliOnly) {
         Invoke-Checked $UvExe @("venv", "--python", "3.12", $VenvDir)
     }
     Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "pyyaml", "pillow", "numpy", "opencv-python-headless", "-e", $HarnessDir)
-    if (Test-Path -LiteralPath $KoharuHarnessDir) {
+    if ($components.Koharu) {
         Invoke-Checked $UvExe @("pip", "install", "--python", $PythonExe, "-e", $KoharuHarnessDir)
     }
 }
@@ -151,7 +162,11 @@ Write-Step "3/4 Initializing engine & CLI configuration"
 $EngCfg = Join-Path $RepoRoot "config\config.json"
 $EngExample = Join-Path $RepoRoot "config\config-example.json"
 if (-not (Test-Path -LiteralPath $EngCfg) -and (Test-Path -LiteralPath $EngExample)) {
-    Copy-Item -LiteralPath $EngExample -Destination $EngCfg
+    if ($EngineProfile -eq "Koharu" -and -not $CliOnly) {
+        Invoke-Checked $PythonExe @("-c", "import json,sys,pathlib; d=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8-sig')); d.setdefault('agent_cli',{})['engine']='koharu'; pathlib.Path(sys.argv[2]).write_text(json.dumps(d,ensure_ascii=False,indent=2),encoding='utf8')", $EngExample, $EngCfg)
+    } else {
+        Copy-Item -LiteralPath $EngExample -Destination $EngCfg
+    }
     Write-Host "Created $EngCfg from config-example.json." -ForegroundColor Green
 } else {
     Write-Host "Keeping existing config at $EngCfg."
@@ -159,12 +174,17 @@ if (-not (Test-Path -LiteralPath $EngCfg) -and (Test-Path -LiteralPath $EngExamp
 
 # 4. Run doctor check
 Write-Step "4/4 Running environment self-check (doctor)"
-& $PythonExe -m cli_anything.manga_translator doctor --no-gemlatch --no-api
+if ($components.MTU) {
+    & $PythonExe -m cli_anything.manga_translator doctor --no-gemlatch --no-api
+} else {
+    if ($components.Koharu) { Invoke-Checked $PythonExe @("-c", "import cli_anything.koharu.core.pipeline") }
+    & $PythonExe -m cli_anything.manga_translator --help
+}
 $DoctorExit = $LASTEXITCODE
 
 Write-Host ""
 Write-Host "Installation finished!" -ForegroundColor Green
-Write-Host "Activate environment with: .\.venv\Scripts\Activate.ps1"
+Write-Host "Activate environment with: .\$EnvName\Scripts\Activate.ps1"
 Write-Host "Run CLI with            : manga-translator-cli --help"
 Write-Host "Open visual config UI   : .\打开调参面板.bat"
 exit $DoctorExit

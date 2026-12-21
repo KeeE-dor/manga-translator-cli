@@ -54,15 +54,27 @@ param(
     [string]$SplitVolume = "",
     [switch]$IncludeModels,
     [switch]$IncludeAllFonts,
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    [ValidateSet("Full", "MTU", "Koharu", "Lite")]
+    [string]$EngineProfile = "Full",
+    [switch]$ShowPlan
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $RepoRoot "engine_profile.ps1")
+$components = Get-MangaEngineProfile -Name $EngineProfile
+if ($ShowPlan) { $components | ConvertTo-Json -Compress; return }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $RepoRoot "dist\portable"
+}
+
+function Invoke-Checked {
+    param([string]$Exe, [string[]]$Arguments)
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Portable verification failed ($LASTEXITCODE)" }
 }
 
 function Write-Step {
@@ -156,6 +168,11 @@ Write-Host "Source Env : $EnvDir" -ForegroundColor Green
 Write-Host "Repo Root  : $RepoRoot" -ForegroundColor Green
 Write-Host "Output Dir : $OutputDir" -ForegroundColor Green
 
+if (-not $components.MTU -and $IncludeModels) { throw "Including MTU models requires MTU or Full." }
+if (-not $components.MTU -and (Test-Path (Join-Path $EnvDir "Lib\site-packages\torch"))) {
+    throw "Use -EnvDir with a lightweight standalone environment without torch."
+}
+if ($EngineProfile -ne "Full") { $BundleName += "-" + $EngineProfile.ToLowerInvariant() }
 $StageRoot = Join-Path $OutputDir $BundleName
 $StagePython = Join-Path $StageRoot "python"
 $StageApp = Join-Path $StageRoot "app"
@@ -221,11 +238,7 @@ for _rel in ("", os.path.join("Library", "bin"), os.path.join("Library", "usr", 
 Write-Step "3/6 Copying clean application files (excluding private configs & outputs)"
 New-Item -ItemType Directory -Path $StageApp -Force | Out-Null
 
-$codeDirs = @(
-    "agent-harness",
-    "koharu-harness",
-    "manga_translator"
-)
+$codeDirs = $components.CodeDirs
 foreach ($d in $codeDirs) {
     $src = Join-Path $RepoRoot $d
     if (Test-Path -LiteralPath $src) {
@@ -301,6 +314,10 @@ if ($cleanCfgExample) {
 }
 Copy-Item -LiteralPath (Join-Path $stageConfig "config-example.json") -Destination (Join-Path $stageConfig "config.json") -Force
 
+if ($EngineProfile -eq "Koharu") {
+    Invoke-Checked (Join-Path $StagePython "python.exe") @("-c", "import json,sys,pathlib; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text(encoding='utf-8-sig')); d['agent_cli']['engine']='koharu'; p.write_text(json.dumps(d,ensure_ascii=False,indent=2),encoding='utf8')", (Join-Path $stageConfig "config.json"))
+}
+
 # Copy only official dict/ files (no private user prompts)
 $stageDict = Join-Path $StageApp "dict"
 New-Item -ItemType Directory -Path $stageDict -Force | Out-Null
@@ -349,6 +366,7 @@ $cliBatContent = @'
 setlocal
 set "PORTABLE_ROOT=%~dp0"
 set "MANGA_TRANSLATOR_ROOT=%PORTABLE_ROOT%app"
+set "MANGA_TRANSLATOR_HOME=%PORTABLE_ROOT%app"
 set "PYTHONPATH=%PORTABLE_ROOT%app\agent-harness;%PORTABLE_ROOT%app\koharu-harness;%PORTABLE_ROOT%app;%PYTHONPATH%"
 set "HF_ENDPOINT=https://hf-mirror.com"
 set "PYTHONUTF8=1"
@@ -438,42 +456,49 @@ Write-Utf8NoBom -Path (Join-Path $StageRoot "使用说明.txt") -Content $readme
 if (-not $SkipVerify) {
     Write-Step "5/6 Verifying staged portable bundle"
     $batPath = Join-Path $StageRoot "manga-translator-cli.bat"
-    $prevLoc = Get-Location
-    $prevEap = $ErrorActionPreference
-    try {
-        Set-Location -LiteralPath $env:TEMP
-        $ErrorActionPreference = "Continue"
-        $docOut = & cmd.exe /c "`"$batPath`" --json doctor --no-gemlatch --no-api" 2>$null
-        $docExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-        Set-Location -LiteralPath $prevLoc
-    }
-    if ($docExit -ne 0) {
-        Write-Host ($docOut -join "`n") -ForegroundColor Red
-        throw "Portable bundle doctor check failed with exit code $docExit"
-    }
-    $jsonLine = ($docOut | Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1)
-    if (-not $jsonLine) {
-        throw "Could not parse JSON output from bundled doctor."
-    }
-    $docObj = $jsonLine | ConvertFrom-Json
-    Write-Host "Doctor ok     : $($docObj.ok) (ok=$($docObj.summary.ok), warn=$($docObj.summary.warn), error=$($docObj.summary.error))" -ForegroundColor Green
-    $repoCheck = $docObj.checks | Where-Object { $_.name -eq "repo_root" } | Select-Object -First 1
-    if ($repoCheck) {
-        Write-Host "Bundled repo  : $($repoCheck.summary)" -ForegroundColor Green
-        if ($repoCheck.summary -notlike "*$BundleName*") {
-            throw "Portable bundle repo_root leaked to host directory: $($repoCheck.summary)"
+    if (-not $components.MTU) {
+        $portablePy = Join-Path $StagePython "python.exe"
+        Invoke-Checked $portablePy @("-I", "-m", "cli_anything.manga_translator", "--help")
+        Invoke-Checked $portablePy @("-I", "-c", "from cli_anything.manga_translator.infra.paths import find_repo_root; import pathlib,sys,json; root=find_repo_root(); assert root == pathlib.Path(sys.argv[1]).resolve(); assert json.loads((root/'config/config.json').read_text(encoding='utf-8-sig'))['agent_cli']['via']=='agent'", $StageApp)
+        if ($components.Koharu) { Invoke-Checked $portablePy @("-I", "-c", "import cli_anything.koharu.core.pipeline") }
+    } else {
+        $prevLoc = Get-Location
+        $prevEap = $ErrorActionPreference
+        try {
+            Set-Location -LiteralPath $env:TEMP
+            $ErrorActionPreference = "Continue"
+            $docOut = & cmd.exe /c "`"$batPath`" --json doctor --no-gemlatch --no-api" 2>$null
+            $docExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+            Set-Location -LiteralPath $prevLoc
+        }
+        if ($docExit -ne 0) {
+            Write-Host ($docOut -join "`n") -ForegroundColor Red
+            throw "Portable bundle doctor check failed with exit code $docExit"
+        }
+        $jsonLine = ($docOut | Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1)
+        if (-not $jsonLine) {
+            throw "Could not parse JSON output from bundled doctor."
+        }
+        $docObj = $jsonLine | ConvertFrom-Json
+        Write-Host "Doctor ok     : $($docObj.ok) (ok=$($docObj.summary.ok), warn=$($docObj.summary.warn), error=$($docObj.summary.error))" -ForegroundColor Green
+        $repoCheck = $docObj.checks | Where-Object { $_.name -eq "repo_root" } | Select-Object -First 1
+        if ($repoCheck) {
+            Write-Host "Bundled repo  : $($repoCheck.summary)" -ForegroundColor Green
+            if ($repoCheck.summary -notlike "*$BundleName*") {
+                throw "Portable bundle repo_root leaked to host directory: $($repoCheck.summary)"
+            }
+        }
+        $cfgCheck = $docObj.checks | Where-Object { $_.name -eq "configs" } | Select-Object -First 1
+        if ($cfgCheck -and $cfgCheck.details -and $cfgCheck.details.effective_via -ne "agent") {
+            throw "Config check failed: expected effective_via='agent', got '$($cfgCheck.details.effective_via)'"
         }
     }
     # Verify no .env or private configs exist inside the staged bundle
     $leakedEnv = @(Get-ChildItem -LiteralPath $StageRoot -Recurse -Force -Filter ".env*" -ErrorAction SilentlyContinue)
     if ($leakedEnv.Count -gt 0) {
         throw "Security check failed: found .env file(s) inside staged bundle: $($leakedEnv.FullName -join ', ')"
-    }
-    $cfgCheck = $docObj.checks | Where-Object { $_.name -eq "configs" } | Select-Object -First 1
-    if ($cfgCheck -and $cfgCheck.details -and $cfgCheck.details.effective_via -ne "agent") {
-        throw "Config check failed: expected effective_via='agent', got '$($cfgCheck.details.effective_via)'"
     }
     Write-Host "Sanitization  : PASS (no .env, default via=agent, isolated repo_root)" -ForegroundColor Green
 } else {

@@ -46,7 +46,6 @@ from .config_schema import _cli_param_rows as _cli_param_rows
 from .config_schema import _get_cli_choices as _get_cli_choices
 from .config_schema import _infer_cli_type as _infer_cli_type
 from .config_schema import build_config_ui_schema as build_config_ui_schema
-from .config_template import _HTML_TEMPLATE as _HTML_TEMPLATE
 
 
 def apply_config_ui_payload(
@@ -70,6 +69,7 @@ def apply_config_ui_payload(
 def render_config_ui_html(embedded_schema: Optional[dict[str, Any]] = None) -> str:
     """Render a self-contained single-file HTML config editor (zero external CDN deps)."""
     embedded_json = json.dumps(embedded_schema, ensure_ascii=False).replace("</", "<\\/")
+    from .config_template import _HTML_TEMPLATE
     return _HTML_TEMPLATE.replace("__EMBEDDED_SCHEMA__", embedded_json)
 
 

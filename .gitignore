@@ -215,3 +215,5 @@ config/cli_config.json
 *.zip
 *.lnk
 qt_ui_environment_diagnostic.py
+.venv-lite/
+.venv-koharu/

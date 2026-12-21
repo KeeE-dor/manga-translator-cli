@@ -137,3 +137,13 @@ def test_shared_daemon_lifecycle(tmp_path, monkeypatch):
     lifecycle.write_state(path, {"page": 2})
     assert json.loads(path.read_text()) == {"page": 2}
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_portable_root_without_mtu(tmp_path, monkeypatch):
+    from cli_anything.manga_translator.infra.paths import find_repo_root
+    for name in ("agent-harness/cli_anything/manga_translator/__main__.py", "config/config-example.json"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.touch()
+    monkeypatch.setenv("MANGA_TRANSLATOR_HOME", str(tmp_path))
+    assert find_repo_root() == tmp_path.resolve()
