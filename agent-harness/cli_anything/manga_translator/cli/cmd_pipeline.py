@@ -270,6 +270,24 @@ def pipeline_run(
                 err=True,
             )
 
+    if engine.strip().lower() == "koharu":
+        _ignored_koharu_opts = [
+            flag
+            for param_name, flag in (
+                ("batch_pages", "--batch-pages"),
+                ("concurrent", "--concurrent"),
+                ("glossary_file", "--glossary"),
+                ("save_glossary", "--save-glossary"),
+                ("max_retries", "--max-retries"),
+            )
+            if _from_cli(param_name)
+        ]
+        if _ignored_koharu_opts:
+            click.echo(
+                f"Note: {', '.join(_ignored_koharu_opts)} ignored with --engine koharu.",
+                err=True,
+            )
+
     state.session.snapshot(f"pipeline_run:{effective_via}")
     res = run_pipeline(
         proj,

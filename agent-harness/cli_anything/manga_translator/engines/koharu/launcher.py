@@ -88,7 +88,6 @@ def find_koharu_binary(explicit: Optional[str] = None) -> Optional[Path]:
 
     home = Path.home()
     common_paths = [
-        Path(r"D:\KoharuApp\koharu.exe"),
         home / "AppData" / "Local" / "Koharu" / "koharu.exe",
         home / "AppData" / "Local" / "Programs" / "Koharu" / "koharu.exe",
         Path(r"C:\Program Files\Koharu\koharu.exe"),
@@ -292,6 +291,48 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+_NONEXISTENT_BACKUP_MARKER: bytes = b'{"__koharu_bridge_existed__": false}'
+
+
+def get_backup_path(config_path: Path) -> Path:
+    """Return the sidecar backup path used to recover ``config.toml`` after an abrupt crash."""
+    return config_path.parent / f".{config_path.name}.bridge_backup"
+
+
+_backup_path_for = get_backup_path
+
+
+def recover_koharu_config_backup(config_path: Optional[Path] = None) -> bool:
+    """Restore ``config.toml`` from an orphaned ``.config.toml.bridge_backup`` if present."""
+    cfg_path = (
+        Path(config_path).expanduser()
+        if config_path is not None
+        else (Path.home() / ".koharu" / "config.toml")
+    )
+    backup_path = get_backup_path(cfg_path)
+    if not backup_path.is_file():
+        return False
+    backup_bytes = backup_path.read_bytes()
+    is_nonexistent_marker = False
+    try:
+        parsed = json.loads(backup_bytes.decode("utf-8"))
+        if isinstance(parsed, dict) and parsed.get("__koharu_bridge_existed__") is False:
+            is_nonexistent_marker = True
+    except Exception:
+        is_nonexistent_marker = False
+
+    if is_nonexistent_marker:
+        if cfg_path.exists():
+            cfg_path.unlink()
+    else:
+        _atomic_write_bytes(cfg_path, backup_bytes)
+    try:
+        backup_path.unlink()
+    except OSError:
+        pass
+    return True
+
+
 class KoharuConfigOverlay:
     """Context manager that temporarily overlays ``~/.koharu/config.toml`` and restores exact bytes."""
 
@@ -309,6 +350,7 @@ class KoharuConfigOverlay:
             if config_path is not None
             else (Path.home() / ".koharu" / "config.toml")
         )
+        self.backup_path: Path = get_backup_path(self.config_path)
         self.bridge_port: int = int(bridge_port)
         self.model_id: str = str(model_id or DEFAULT_KOHARU_BRIDGE_MODEL_ID)
         self.target_lang: str = str(target_lang or "CHS")
@@ -331,6 +373,11 @@ class KoharuConfigOverlay:
             else:
                 if self.config_path.exists():
                     self.config_path.unlink()
+            if self.backup_path.exists():
+                try:
+                    self.backup_path.unlink()
+                except OSError:
+                    pass
             self.restored = True
         finally:
             self._active = False
@@ -345,13 +392,17 @@ class KoharuConfigOverlay:
         if not self.enabled:
             return self
 
+        recover_koharu_config_backup(self.config_path)
+
         if self.config_path.exists():
             self.existed = True
             self.original_bytes = self.config_path.read_bytes()
+            _atomic_write_bytes(self.backup_path, self.original_bytes)
             raw_text = self.original_bytes.decode("utf-8")
         else:
             self.existed = False
             self.original_bytes = None
+            _atomic_write_bytes(self.backup_path, _NONEXISTENT_BACKUP_MARKER)
             raw_text = ""
 
         patched_text = patch_koharu_config_toml(
@@ -501,7 +552,7 @@ def ensure_koharu_ready(
     )
     if resolved_bin is None:
         raise FileNotFoundError(
-            "Koharu executable not found. Install Koharu (e.g. D:\\KoharuApp\\koharu.exe), "
+            "Koharu executable not found. Install Koharu, "
             "set the KOHARU_BIN environment variable, or pass --koharu-bin <path>."
         )
 
@@ -517,7 +568,8 @@ def ensure_koharu_ready(
         for p in (image_paths or [])
         if str(p or "").strip()
     ]
-    cmd = [str(resolved_bin), *abs_image_paths]
+    # Koharu CLI accepts at most one positional path argument; remaining pages are imported via MCP.
+    cmd = [str(resolved_bin), abs_image_paths[0]] if abs_image_paths else [str(resolved_bin)]
     launch_env = dict(os.environ)
     if not launch_env.get("HF_ENDPOINT"):
         launch_env["HF_ENDPOINT"] = "https://hf-mirror.com"
@@ -529,7 +581,7 @@ def ensure_koharu_ready(
     )
 
     deadline = time.monotonic() + float(startup_timeout_sec)
-    expected_pages = len(abs_image_paths)
+    expected_pages = 1 if abs_image_paths else 0
     last_count = -1
     stable_since: Optional[float] = None
     while True:
@@ -578,7 +630,9 @@ __all__ = [
     "KoharuConfigOverlay",
     "ensure_koharu_ready",
     "find_koharu_binary",
+    "get_backup_path",
     "is_default_koharu_mcp_url",
     "map_target_lang_to_bcp47",
     "patch_koharu_config_toml",
+    "recover_koharu_config_backup",
 ]

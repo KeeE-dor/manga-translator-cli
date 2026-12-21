@@ -6500,6 +6500,651 @@ def test_koharu_launcher_config_overlay_and_restore(
         srv_thread.join(timeout=5.0)
 
 
+def _start_fake_koharu_mcp_server(state: dict[str, Any]) -> tuple[Any, Any, int]:
+    """Spin up a lightweight local Streamable HTTP fake Koharu MCP server driven by ``state``."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    run_counter = {"n": 0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Mcp-Session-Id", "sess-phase-c-test")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _tool_ok(self, req_id: Any, data: Any) -> None:
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                        "isError": False,
+                    },
+                }
+            )
+
+        def _tool_err(self, req_id: Any, message: str) -> None:
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": message}],
+                        "isError": True,
+                    },
+                }
+            )
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = body.get("method")
+            req_id = body.get("id")
+            if method == "initialize":
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "koharu-fake", "version": "0.127.2"},
+                        },
+                    }
+                )
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "tools/list":
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {"name": n}
+                                for n in ("get_project", "get_page", "import", "run", "wait", "export", "edit")
+                            ]
+                        },
+                    }
+                )
+                return
+            if method == "tools/call":
+                params = body.get("params") or {}
+                name = params.get("name")
+                args = params.get("arguments") or {}
+                if not state.get("project_open", True):
+                    self._tool_err(req_id, "no project is open")
+                    return
+                if name == "get_project":
+                    self._tool_ok(req_id, {"pages": list(state.get("pages") or [])})
+                    return
+                if name == "get_page":
+                    pid = args.get("page")
+                    for pg in state.get("pages") or []:
+                        if isinstance(pg, dict) and pg.get("id") == pid:
+                            self._tool_ok(req_id, pg)
+                            return
+                    self._tool_ok(req_id, {"id": pid, "layers": []})
+                    return
+                if name == "import":
+                    created = []
+                    for p in args.get("paths") or []:
+                        pid = f"page_{len(state.setdefault('pages', [])) + 1}"
+                        state["pages"].append({"id": pid, "name": Path(p).stem, "path": p})
+                        created.append({"kind": "page", "id": pid})
+                    self._tool_ok(req_id, {"created": created})
+                    return
+                if name == "run":
+                    run_counter["n"] += 1
+                    self._tool_ok(req_id, {"run": run_counter["n"]})
+                    return
+                if name == "wait":
+                    self._tool_ok(
+                        req_id,
+                        {"events": [{"kind": "ended", "run": args.get("run"), "outcome": {"kind": "done"}}]},
+                    )
+                    return
+                if name == "export":
+                    self._tool_ok(req_id, {"ok": True, "destination": args.get("destination")})
+                    return
+                self._tool_ok(req_id, {"ok": True})
+                return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, port
+
+
+def test_phase_c_koharu_launcher_single_arg_and_backup_recovery(tmp_path: Path, monkeypatch: Any) -> None:
+    """Fix #9 & #10: no hardcoded D:\\KoharuApp path, 1 CLI arg to koharu.exe, crash backup recovery."""
+    import subprocess
+    from cli_anything.koharu.core.mcp_client import KoharuMcpClient
+    from cli_anything.manga_translator.engines.koharu import launcher as launcher_mod
+    from cli_anything.manga_translator.engines.koharu.launcher import (
+        KoharuConfigOverlay,
+        ensure_koharu_ready,
+        recover_koharu_config_backup,
+    )
+
+    launcher_src = Path(launcher_mod.__file__).read_text(encoding="utf-8")
+    assert "D:\\KoharuApp" not in launcher_src
+
+    # Backup write + normal restore + crash recovery
+    cfg_path = tmp_path / "config.toml"
+    original_content = b'[pipeline.translator]\nprovider = "deepseek"\n'
+    cfg_path.write_bytes(original_content)
+    backup_path = tmp_path / ".config.toml.bridge_backup"
+
+    with KoharuConfigOverlay(config_path=cfg_path, bridge_port=18799, target_lang="CHS") as overlay:
+        assert backup_path.is_file()
+        assert backup_path.read_bytes() == original_content
+        assert b"18799" in cfg_path.read_bytes()
+    assert overlay.restored is True
+    assert not backup_path.exists()
+    assert cfg_path.read_bytes() == original_content
+
+    # Simulate abrupt crash leaving patched config + orphaned backup
+    cfg_path.write_bytes(b'[providers.openai-compatible]\nbase_url = "http://127.0.0.1:18799/v1"\n')
+    backup_path.write_bytes(original_content)
+    assert recover_koharu_config_backup(cfg_path) is True
+    assert cfg_path.read_bytes() == original_content
+    assert not backup_path.exists()
+    assert recover_koharu_config_backup(cfg_path) is False
+
+    # ensure_koharu_ready passes only abs_image_paths[0] even when 3 images are given
+    img1 = tmp_path / "001.png"
+    img2 = tmp_path / "002.png"
+    img3 = tmp_path / "003.png"
+    for p in (img1, img2, img3):
+        p.write_bytes(b"png")
+    fake_bin = tmp_path / "koharu.exe"
+    fake_bin.write_bytes(b"stub")
+
+    state: dict[str, Any] = {"project_open": False, "pages": []}
+    server, srv_thread, mcp_port = _start_fake_koharu_mcp_server(state)
+    launched_cmds: list[list[str]] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+        launched_cmds.append(list(cmd))
+        state["project_open"] = True
+        state["pages"] = [{"id": "page_1", "path": str(img1.resolve())}]
+
+        class _DummyProc:
+            pid = 43211
+
+        return _DummyProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    try:
+        client = KoharuMcpClient(f"http://127.0.0.1:{mcp_port}/mcp", timeout_sec=5.0)
+        res = ensure_koharu_ready(
+            client,
+            [str(img1), str(img2), str(img3)],
+            koharu_bin=fake_bin,
+            restart_for_config=False,
+            startup_timeout_sec=5.0,
+            poll_interval_sec=0.05,
+        )
+        assert res["launched"] is True
+        assert res["page_count"] == 1
+        assert len(launched_cmds) == 1
+        assert launched_cmds[0] == [str(fake_bin.resolve()), str(img1.resolve())]
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
+
+
+def test_phase_c_koharu_page_id_chunked_import_and_resolution(tmp_path: Path) -> None:
+    """Fix #4: chunked <=50 imports, get_page fallback matching, and no blind after_ids[-1]."""
+    from cli_anything.manga_translator.engines.koharu.engine import _import_and_resolve_pages
+
+    imgs = []
+    for idx in range(55):
+        p = tmp_path / f"page_{idx:03d}.png"
+        p.write_bytes(b"x")
+        imgs.append(str(p.resolve()))
+
+    # Page 0 already exists in Koharu, but get_project only returns ID (no path); get_page has name.
+    project_pages: list[dict[str, Any]] = [{"id": "p_existing_0"}]
+    page_meta: dict[str, dict[str, Any]] = {"p_existing_0": {"id": "p_existing_0", "name": "page_000.png"}}
+    import_chunks: list[list[str]] = []
+    counter = {"n": 0}
+
+    def fake_get_project(_client: Any) -> dict[str, Any]:
+        return {"pages": list(project_pages)}
+
+    def fake_extract_page_ids(payload: dict[str, Any]) -> list[Any]:
+        return [p["id"] for p in payload.get("pages", [])]
+
+    def fake_get_page(_client: Any, pid: Any) -> dict[str, Any]:
+        return page_meta.get(str(pid), {})
+
+    def fake_import_paths(_client: Any, paths: list[str]) -> dict[str, Any]:
+        import_chunks.append(list(paths))
+        created: list[str] = []
+        for path_str in paths:
+            counter["n"] += 1
+            pid = f"p_new_{counter['n']}"
+            project_pages.append({"id": pid})
+            page_meta[pid] = {"id": pid, "name": Path(path_str).name}
+            created.append(pid)
+        return {"pages": created}
+
+    core = {
+        "get_project": fake_get_project,
+        "extract_page_ids": fake_extract_page_ids,
+        "get_page": fake_get_page,
+        "import_paths": fake_import_paths,
+    }
+
+    resolved_ids, imported_count, _ = _import_and_resolve_pages(None, core, imgs, chunk_size=50)
+    assert len(resolved_ids) == 55
+    assert resolved_ids[0] == "p_existing_0"
+    assert imported_count == 54
+    assert [len(c) for c in import_chunks] == [50, 4]
+
+    # Verify unresolved page raises RuntimeError rather than silently returning after_ids[-1]
+    bad_img = str((tmp_path / "ghost.png").resolve())
+    core_noop = {
+        "get_project": lambda _c: {"pages": [{"id": "unrelated_1"}]},
+        "extract_page_ids": fake_extract_page_ids,
+        "get_page": lambda _c, _pid: {"id": "unrelated_1", "name": "other.png"},
+        "import_paths": lambda _c, _paths: {},
+    }
+    with pytest.raises(RuntimeError, match="could not resolve page IDs"):
+        _import_and_resolve_pages(None, core_noop, [bad_img], chunk_size=50)
+
+
+def test_phase_c_koharu_builtin_pipeline_and_agent_rejection(tmp_path: Path, monkeypatch: Any) -> None:
+    """Fix #7 & #8: Koharu builtin mode skips bridge/overlay; agent mode raises explicit error."""
+    from cli_anything.manga_translator.engines.koharu import engine as koharu_eng_mod
+    from cli_anything.manga_translator.engines.koharu.engine import KoharuEngine
+    from cli_anything.manga_translator.pipeline import orchestrator as orch_mod
+
+    img1 = tmp_path / "p1.png"
+    img1.write_bytes(b"png")
+    out_dir = tmp_path / "out"
+
+    # Reject bridge/overlay construction in builtin mode
+    def _fail_bridge(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("KoharuOpenAiBridge must not be started in builtin mode")
+
+    def _fail_overlay(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("KoharuConfigOverlay must not be used in builtin mode")
+
+    monkeypatch.setattr(koharu_eng_mod, "KoharuOpenAiBridge", _fail_bridge)
+    monkeypatch.setattr(koharu_eng_mod, "KoharuConfigOverlay", _fail_overlay)
+
+    state: dict[str, Any] = {
+        "project_open": True,
+        "pages": [{"id": "pg_1", "path": str(img1.resolve())}],
+    }
+    server, srv_thread, mcp_port = _start_fake_koharu_mcp_server(state)
+    try:
+        eng = KoharuEngine(mcp_url=f"http://127.0.0.1:{mcp_port}/mcp", auto_launch=False)
+        res = eng.run_builtin_pipeline(
+            [str(img1)],
+            inpaint=True,
+            no_render=False,
+            output_dir=str(out_dir),
+            output_format="png",
+        )
+        assert res["ok"] is True
+        assert res["koharu_mode"] == "builtin"
+        assert res["page_ids"] == ["pg_1"]
+        assert res["stages"]["koharu_run"]["stages"] == ["detect", "recognize", "inpaint", "translate"]
+
+        # Orchestrator rejects --via agent on Koharu non-builtin
+        proj = {"pages": [{"image_path": str(img1)}], "config_overrides": {}}
+        with pytest.raises(ValueError, match="agent"):
+            orch_mod._run_generic_engine_pipeline(
+                proj,
+                engine_backend=eng,
+                mode="agent",
+                target_lang="CHS",
+                prompt_file=None,
+                translate_cmd=None,
+                preset="chinese_png",
+                output_dir=str(out_dir),
+                inpaint=True,
+                no_render=False,
+                pages_spec=None,
+                cdp_port=9222,
+                cdp_site="gemini",
+                cdp_url=None,
+                port=18080,
+                mention="@Gemlatch",
+                web_model=None,
+                ui_mode=None,
+                gemlatch_bin=None,
+                timeout_sec=60,
+                gemlatch_timeout_sec=60,
+                overwrite=True,
+                api_provider=None,
+                api_model=None,
+                api_base=None,
+                koharu_mode="external",
+                config_overrides=None,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
+
+
+def test_phase_c_cli_engine_flags_and_doctor_koharu_severity(tmp_path: Path, monkeypatch: Any) -> None:
+    """Fix #6, #8, #11: --engine on extract/render, ignored-flag notice, and doctor severity."""
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.cli import cmd_project, cmd_pipeline
+    from cli_anything.manga_translator.cli.app import cli
+    from cli_anything.manga_translator.contracts.models import HealthStatus
+    from cli_anything.manga_translator.diagnostics import doctor as diag_doctor
+
+    # 1. Doctor severity for koharu_harness_missing vs auto_launch on/off
+    class _MissingHarnessEngine:
+        def check_health(self) -> HealthStatus:
+            return HealthStatus(
+                ok=False,
+                backend="koharu",
+                detail="cli-anything-koharu package is not installed.",
+                error="koharu_harness_missing",
+                exit_code=2,
+            )
+
+    monkeypatch.setattr(diag_doctor, "get_engine", lambda name, **kw: _MissingHarnessEngine())
+    chk_missing = diag_doctor._check_engine(tmp_path, {"engine": "koharu"})
+    assert chk_missing["status"] == "error"
+    assert "pip install -e ./koharu-harness" in (chk_missing.get("fix_hint") or "")
+
+    class _UnreachableEngine:
+        def check_health(self) -> HealthStatus:
+            return HealthStatus(
+                ok=False,
+                backend="koharu",
+                detail="MCP connection refused",
+                error="connection_error",
+                exit_code=1,
+            )
+
+    monkeypatch.setattr(diag_doctor, "get_engine", lambda name, **kw: _UnreachableEngine())
+    chk_auto_on = diag_doctor._check_engine(tmp_path, {"engine": "koharu", "koharu_auto_launch": True})
+    assert chk_auto_on["status"] == "warn"
+    chk_auto_off = diag_doctor._check_engine(tmp_path, {"engine": "koharu", "koharu_auto_launch": False})
+    assert chk_auto_off["status"] == "error"
+
+    # 2. extract run / render inpaint / render run pass --engine and tolerate log_file=None
+    img1 = tmp_path / "001.png"
+    img1.write_bytes(b"png")
+    seen_engines: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(cmd_project, "load_cli_config", lambda: {"engine": "mtu"})
+    monkeypatch.setattr(
+        cmd_project,
+        "run_extract",
+        lambda proj, **kw: (seen_engines.append(("extract", kw["engine"])), {"ok": True, "processed": 1, "failed": 0, "log_file": None})[1],
+    )
+    monkeypatch.setattr(
+        cmd_project,
+        "run_inpaint",
+        lambda proj, **kw: (seen_engines.append(("inpaint", kw["engine"])), {"ok": True, "processed": 1, "failed": 0, "log_file": None})[1],
+    )
+    monkeypatch.setattr(
+        cmd_project,
+        "render_pages",
+        lambda proj, **kw: (seen_engines.append(("render", kw["engine"])), {"ok": True, "processed": 1, "failed": 0, "log_file": None})[1],
+    )
+
+    runner = CliRunner()
+    r1 = runner.invoke(cli, ["extract", "run", str(img1), "--engine", "koharu"])
+    assert r1.exit_code == 0, r1.output
+    r2 = runner.invoke(cli, ["render", "inpaint", str(img1), "--engine", "koharu"])
+    assert r2.exit_code == 0, r2.output
+    r3 = runner.invoke(cli, ["render", "run", str(img1), "--engine", "koharu"])
+    assert r3.exit_code == 0, r3.output
+    assert seen_engines == [("extract", "koharu"), ("inpaint", "koharu"), ("render", "koharu")]
+
+    # 3. pipeline run --engine koharu emits notice when MTU-only flags are passed
+    monkeypatch.setattr(cmd_pipeline, "run_pipeline", lambda *a, **kw: {"ok": True, "via": "cdp", "engine": "koharu", "stages": {}})
+    r4 = runner.invoke(
+        cli,
+        ["pipeline", "run", str(img1), "--engine", "koharu", "--via", "cdp", "--batch-pages", "4", "--concurrent"],
+    )
+    assert r4.exit_code == 0, r4.output
+    assert "--batch-pages" in r4.output and "--concurrent" in r4.output
+
+
+def test_koharu_phase_c_audit_fixes(tmp_path: Path, monkeypatch: Any) -> None:
+    """Comprehensive Phase C2 regression test covering fixes #4, #6, #7, #9, #10, #11."""
+    import subprocess
+    from click.testing import CliRunner
+    from cli_anything.koharu.core.mcp_client import KoharuMcpClient
+    from cli_anything.manga_translator.cli import cmd_project
+    from cli_anything.manga_translator.cli.app import cli
+    from cli_anything.manga_translator.contracts.models import HealthStatus
+    from cli_anything.manga_translator.diagnostics import doctor as diag_doctor
+    from cli_anything.manga_translator.engines.koharu import engine as koharu_eng_mod
+    from cli_anything.manga_translator.engines.koharu.engine import (
+        _extract_created_page_ids,
+        _import_and_resolve_pages,
+        _match_pages_via_get_page,
+    )
+    from cli_anything.manga_translator.engines.koharu.launcher import (
+        ensure_koharu_ready,
+        get_backup_path,
+        recover_koharu_config_backup,
+    )
+    from cli_anything.manga_translator.pipeline import orchestrator as orch_mod
+
+    # 1. Realistic Koharu 0.127.2 get_project (no path/name) + get_page stem matching + Change.created IDs
+    img_001 = tmp_path / "001.png"
+    img_002 = tmp_path / "002.png"
+    img_001.write_bytes(b"png1")
+    img_002.write_bytes(b"png2")
+
+    assert _extract_created_page_ids({"created": [{"kind": "page", "id": "p2"}]}) == ["p2"]
+    assert _extract_created_page_ids({"imported": ["p3"]}) == ["p3"]
+
+    proj_pages: list[dict[str, Any]] = [{"id": "p1", "texts": 0, "translated": 0}]
+    page_docs: dict[str, dict[str, Any]] = {"p1": {"id": "p1", "name": "001"}}
+    imported_calls: list[list[str]] = []
+
+    def _get_project(_client: Any) -> dict[str, Any]:
+        return {"pages": list(proj_pages)}
+
+    def _extract_ids(payload: dict[str, Any]) -> list[Any]:
+        return [p["id"] for p in payload.get("pages", [])]
+
+    def _get_page(_client: Any, pid: Any) -> dict[str, Any]:
+        return page_docs.get(str(pid), {})
+
+    def _import_paths(_client: Any, paths: list[str]) -> dict[str, Any]:
+        imported_calls.append(list(paths))
+        proj_pages.append({"id": "p2", "texts": 0, "translated": 0})
+        proj_pages.append({"id": "p_other_tail", "texts": 0, "translated": 0})
+        return {"created": [{"kind": "page", "id": "p2"}]}
+
+    matched_direct = _match_pages_via_get_page(None, _get_page, ["p1"], [str(img_001.resolve())])
+    assert matched_direct[str(img_001.resolve())] == "p1"
+
+    core_fake = {
+        "get_project": _get_project,
+        "extract_page_ids": _extract_ids,
+        "get_page": _get_page,
+        "import_paths": _import_paths,
+    }
+    resolved_ids, imp_count, _ = _import_and_resolve_pages(
+        None,
+        core_fake,
+        [str(img_001.resolve()), str(img_002.resolve())],
+    )
+    assert resolved_ids == ["p1", "p2"]
+    assert imp_count == 1
+    assert imported_calls == [[str(img_002.resolve())]]
+
+    # 2. --engine koharu --via builtin end-to-end without starting bridge or touching config.toml
+    out_dir = tmp_path / "builtin_out"
+    monkeypatch.setattr(
+        koharu_eng_mod,
+        "KoharuOpenAiBridge",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("bridge must not start in builtin mode")),
+    )
+    monkeypatch.setattr(
+        koharu_eng_mod,
+        "KoharuConfigOverlay",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("config overlay must not run in builtin mode")),
+    )
+
+    mcp_state: dict[str, Any] = {
+        "project_open": True,
+        "pages": [{"id": "pg_builtin", "path": str(img_001.resolve())}],
+    }
+    server, srv_thread, mcp_port = _start_fake_koharu_mcp_server(mcp_state)
+    try:
+        proj = {"pages": [{"image_path": str(img_001)}], "config_overrides": {}}
+        builtin_res = orch_mod.run_pipeline(
+            proj,
+            engine="koharu",
+            via="builtin",
+            output_dir=str(out_dir),
+            inpaint=True,
+            no_render=False,
+            koharu_mcp_url=f"http://127.0.0.1:{mcp_port}/mcp",
+            koharu_auto_launch=False,
+        )
+        assert builtin_res["ok"] is True
+        assert builtin_res["engine"] == "koharu"
+        assert builtin_res["via"] == "builtin"
+        assert builtin_res["koharu_mode"] == "builtin"
+        assert builtin_res["page_ids"] == ["pg_builtin"]
+
+        # 3. --engine koharu --via agent gives clear actionable guidance
+        with pytest.raises(ValueError) as exc_info:
+            orch_mod.run_pipeline(
+                proj,
+                engine="koharu",
+                via="agent",
+                koharu_mcp_url=f"http://127.0.0.1:{mcp_port}/mcp",
+                koharu_auto_launch=False,
+            )
+        msg = str(exc_info.value)
+        assert "agent" in msg and "--engine mtu" in msg and "--via cdp" in msg
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
+
+    # 4. extract run / render inpaint / render run --engine koharu passthrough + missing log_file
+    seen_stage_engines: list[tuple[str, str]] = []
+    monkeypatch.setattr(cmd_project, "load_cli_config", lambda: {"engine": "mtu"})
+    monkeypatch.setattr(
+        cmd_project,
+        "run_extract",
+        lambda p, **kw: (seen_stage_engines.append(("extract", kw["engine"])), {"ok": True, "processed": 1, "failed": 0})[1],
+    )
+    monkeypatch.setattr(
+        cmd_project,
+        "run_inpaint",
+        lambda p, **kw: (seen_stage_engines.append(("inpaint", kw["engine"])), {"ok": True, "processed": 1, "failed": 0})[1],
+    )
+    monkeypatch.setattr(
+        cmd_project,
+        "render_pages",
+        lambda p, **kw: (seen_stage_engines.append(("render", kw["engine"])), {"ok": True, "processed": 1, "failed": 0})[1],
+    )
+    runner = CliRunner()
+    for cmd_args in (
+        ["extract", "run", str(img_001), "--engine", "koharu"],
+        ["render", "inpaint", str(img_001), "--engine", "koharu"],
+        ["render", "run", str(img_001), "--engine", "koharu"],
+    ):
+        res_cli = runner.invoke(cli, cmd_args)
+        assert res_cli.exit_code == 0, res_cli.output
+        assert "log=-" in res_cli.output
+    assert seen_stage_engines == [("extract", "koharu"), ("inpaint", "koharu"), ("render", "koharu")]
+
+    # 5. KoharuConfigOverlay crash backup recovery (existing + non-existent marker) & single-arg launch
+    cfg_existing = tmp_path / "existing_config.toml"
+    orig_bytes = b'[pipeline.translator]\nmodel = "deepseek/deepseek-chat"\n'
+    cfg_existing.write_bytes(orig_bytes)
+    bkp_existing = get_backup_path(cfg_existing)
+    bkp_existing.write_bytes(orig_bytes)
+    cfg_existing.write_bytes(b'[providers.openai-compatible]\nbase_url = "http://127.0.0.1:18787/v1"\n')
+    assert recover_koharu_config_backup(cfg_existing) is True
+    assert cfg_existing.read_bytes() == orig_bytes
+    assert not bkp_existing.exists()
+
+    cfg_missing = tmp_path / "new_config.toml"
+    bkp_missing = get_backup_path(cfg_missing)
+    cfg_missing.write_bytes(b'[providers.openai-compatible]\nbase_url = "http://127.0.0.1:18787/v1"\n')
+    bkp_missing.write_bytes(b'{"__koharu_bridge_existed__": false}')
+    assert recover_koharu_config_backup(cfg_missing) is True
+    assert not cfg_missing.exists()
+    assert not bkp_missing.exists()
+
+    fake_bin = tmp_path / "koharu.exe"
+    fake_bin.write_bytes(b"bin")
+    launch_state: dict[str, Any] = {"project_open": False, "pages": []}
+    server2, srv_thread2, mcp_port2 = _start_fake_koharu_mcp_server(launch_state)
+    popen_cmds: list[list[str]] = []
+
+    def _fake_popen2(cmd: list[str], **kwargs: Any) -> Any:
+        popen_cmds.append(list(cmd))
+        launch_state["project_open"] = True
+        launch_state["pages"] = [{"id": "p1", "path": str(img_001.resolve())}]
+        return type("_P", (), {"pid": 9999})()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen2)
+    try:
+        c2 = KoharuMcpClient(f"http://127.0.0.1:{mcp_port2}/mcp", timeout_sec=5.0)
+        ready = ensure_koharu_ready(
+            c2,
+            [str(img_001), str(img_002)],
+            koharu_bin=fake_bin,
+            restart_for_config=False,
+            startup_timeout_sec=5.0,
+            poll_interval_sec=0.05,
+        )
+        assert ready["launched"] is True
+        assert popen_cmds == [[str(fake_bin.resolve()), str(img_001.resolve())]]
+    finally:
+        server2.shutdown()
+        server2.server_close()
+        srv_thread2.join(timeout=5.0)
+
+    # 6. doctor._check_engine returns error when koharu_harness_missing
+    class _MissingHarness:
+        def check_health(self) -> HealthStatus:
+            return HealthStatus(
+                ok=False,
+                backend="koharu",
+                detail="cli-anything-koharu missing",
+                error="koharu_harness_missing",
+                exit_code=2,
+            )
+
+    monkeypatch.setattr(diag_doctor, "get_engine", lambda name, **kw: _MissingHarness())
+    chk = diag_doctor._check_engine(tmp_path, {"engine": "koharu"})
+    assert chk["status"] == "error"
+    assert "pip install -e ./koharu-harness" in (chk.get("fix_hint") or "")
+
+
+
 
 
 

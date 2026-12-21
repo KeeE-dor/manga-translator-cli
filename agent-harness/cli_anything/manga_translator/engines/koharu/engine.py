@@ -85,6 +85,7 @@ def _match_project_pages(
 
     by_resolved: dict[str, Any] = {}
     by_name: dict[str, Any] = {}
+    by_stem: dict[str, Any] = {}
     for item in pages:
         if not isinstance(item, dict):
             continue
@@ -102,22 +103,232 @@ def _match_project_pages(
                     by_resolved[_norm_image_key(val)] = pid
                 except OSError:
                     by_resolved[val.strip()] = pid
-                by_name[Path(val.strip()).name.lower()] = pid
+                p_val = Path(val.strip())
+                by_name[p_val.name.lower()] = pid
+                by_stem[p_val.stem.lower()] = pid
         for key in ("name", "filename", "title"):
             val = item.get(key)
             if isinstance(val, str) and val.strip():
-                by_name[Path(val.strip()).name.lower()] = pid
+                p_val = Path(val.strip())
+                by_name[p_val.name.lower()] = pid
+                by_stem[p_val.stem.lower()] = pid
+                by_stem[val.strip().lower()] = pid
 
     for raw_path in image_paths:
         norm = _norm_image_key(raw_path)
         if norm in by_resolved:
             mapping[norm] = by_resolved[norm]
         else:
-            fname = Path(norm).name.lower()
+            p_norm = Path(norm)
+            fname = p_norm.name.lower()
+            fstem = p_norm.stem.lower()
             if fname in by_name:
                 mapping[norm] = by_name[fname]
+            elif fstem in by_stem:
+                mapping[norm] = by_stem[fstem]
 
     return mapping, page_ids
+
+
+def _extract_created_page_ids(import_result: Any) -> list[Any]:
+    """Extract newly created page IDs returned by Koharu's ``import`` MCP tool.
+
+    Supports Koharu 0.127.2 ``Change`` objects (``{"created": [{"kind": "page", "id": ...}]}``)
+    as well as legacy/mock payloads (``{"imported": [...]}``, ``{"pages": [...]}``, etc.).
+    """
+    if isinstance(import_result, dict) and isinstance(import_result.get("created"), list):
+        created_out: list[Any] = []
+        for item in import_result["created"]:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            has_page_key = "page" in item
+            if kind == "page" or has_page_key:
+                pid = item.get("id")
+                if pid is None and isinstance(item.get("page"), dict):
+                    pid = item["page"].get("id")
+                if pid is None and not isinstance(item.get("page"), dict):
+                    pid = item.get("page")
+                if pid is None:
+                    pid = item.get("page_id")
+                if pid is not None:
+                    created_out.append(pid)
+        if created_out:
+            return created_out
+
+    candidates: Any = None
+    if isinstance(import_result, dict):
+        for key in ("pages", "page_ids", "imported", "ids"):
+            if isinstance(import_result.get(key), list):
+                candidates = import_result[key]
+                break
+    elif isinstance(import_result, list):
+        candidates = import_result
+
+    if not isinstance(candidates, list):
+        return []
+
+    out: list[Any] = []
+    for item in candidates:
+        if isinstance(item, dict):
+            pid = item.get("id")
+            if pid is None:
+                pid = item.get("page")
+            if pid is None:
+                pid = item.get("page_id")
+            if pid is not None:
+                out.append(pid)
+        elif item is not None:
+            out.append(item)
+    return out
+
+
+def _match_pages_via_get_page(
+    client: Any,
+    get_page_fn: Optional[Callable[[Any, Any], Any]],
+    page_ids: list[Any],
+    image_paths: list[str],
+) -> dict[str, Any]:
+    """Match image paths to Koharu page IDs by inspecting ``get_page(pid)`` metadata (path/name/stem)."""
+    if not callable(get_page_fn) or not page_ids or not image_paths:
+        return {}
+
+    by_resolved: dict[str, Any] = {}
+    by_name: dict[str, Any] = {}
+    by_stem: dict[str, Any] = {}
+    for pid in page_ids:
+        try:
+            page_payload = get_page_fn(client, pid)
+        except Exception:
+            continue
+        if not isinstance(page_payload, dict):
+            continue
+        meta_dicts = [page_payload]
+        if isinstance(page_payload.get("page"), dict):
+            meta_dicts.append(page_payload["page"])
+        for meta in meta_dicts:
+            for key in ("path", "source_path", "file", "source"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    try:
+                        by_resolved[_norm_image_key(val)] = pid
+                    except OSError:
+                        by_resolved[val.strip()] = pid
+                    p_val = Path(val.strip())
+                    by_name[p_val.name.lower()] = pid
+                    by_stem[p_val.stem.lower()] = pid
+            for key in ("name", "filename", "title"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    p_val = Path(val.strip())
+                    by_name[p_val.name.lower()] = pid
+                    by_stem[p_val.stem.lower()] = pid
+                    by_stem[val.strip().lower()] = pid
+
+    mapping: dict[str, Any] = {}
+    for raw_path in image_paths:
+        norm = _norm_image_key(raw_path)
+        if norm in by_resolved:
+            mapping[norm] = by_resolved[norm]
+        else:
+            p_norm = Path(norm)
+            fname = p_norm.name.lower()
+            fstem = p_norm.stem.lower()
+            if fname in by_name:
+                mapping[norm] = by_name[fname]
+            elif fstem in by_stem:
+                mapping[norm] = by_stem[fstem]
+    return mapping
+
+
+def _resolve_page_ids_via_get_page(
+    client: Any,
+    core: dict[str, Any],
+    page_ids: list[Any],
+    image_paths: list[str],
+) -> dict[str, Any]:
+    """Compatibility wrapper calling ``_match_pages_via_get_page``."""
+    return _match_pages_via_get_page(client, core.get("get_page"), page_ids, image_paths)
+
+
+def _import_and_resolve_pages(
+    client: Any,
+    core: dict[str, Any],
+    norm_paths: list[str],
+    *,
+    chunk_size: int = 50,
+    opened_via_cli: bool = False,
+) -> tuple[list[Any], int, Any]:
+    """Ensure all ``norm_paths`` exist in Koharu and resolve their exact page IDs.
+
+    Imports missing paths in chunks of ``chunk_size`` (default 50) and never falls back
+    blindly to ``after_ids[-1]`` when a page cannot be matched.
+    """
+    get_project = core["get_project"]
+    extract_page_ids = core["extract_page_ids"]
+    import_paths = core["import_paths"]
+
+    proj_before = get_project(client)
+    matched, before_ids = _match_project_pages(proj_before, norm_paths, extract_page_ids)
+
+    unmatched_before = [p for p in norm_paths if p not in matched]
+    if unmatched_before and before_ids:
+        via_get_page = _resolve_page_ids_via_get_page(client, core, before_ids, unmatched_before)
+        matched.update(via_get_page)
+
+    if opened_via_cli and norm_paths and norm_paths[0] not in matched and len(before_ids) == 1:
+        matched[norm_paths[0]] = before_ids[0]
+
+    missing = [p for p in norm_paths if p not in matched]
+    imported_count = 0
+    last_import_res: Any = None
+    prev_ids = list(before_ids)
+    eff_chunk = max(1, int(chunk_size))
+
+    for start in range(0, len(missing), eff_chunk):
+        chunk = missing[start : start + eff_chunk]
+        chunk_res = import_paths(client, chunk)
+        last_import_res = chunk_res
+        imported_count += len(chunk)
+
+        created_ids = _extract_created_page_ids(chunk_res)
+        proj_after = get_project(client)
+        chunk_matched, after_ids = _match_project_pages(proj_after, chunk, extract_page_ids)
+        matched.update(chunk_matched)
+
+        prev_set = set(prev_ids)
+        diff_ids = [pid for pid in after_ids if pid not in prev_set]
+        if created_ids:
+            seen_created = set(created_ids)
+            candidate_new_ids = list(created_ids) + [pid for pid in diff_ids if pid not in seen_created]
+        else:
+            candidate_new_ids = diff_ids
+
+        still_unmatched = [p for p in chunk if p not in matched]
+        if still_unmatched and candidate_new_ids:
+            via_get_page = _resolve_page_ids_via_get_page(client, core, candidate_new_ids, still_unmatched)
+            matched.update(via_get_page)
+
+        used_ids = set(matched.values())
+        remaining_new = [pid for pid in candidate_new_ids if pid not in used_ids]
+        new_iter = iter(remaining_new)
+        for p in chunk:
+            if p not in matched:
+                nxt = next(new_iter, None)
+                if nxt is not None:
+                    matched[p] = nxt
+
+        prev_ids = list(after_ids)
+
+    unresolved = [p for p in norm_paths if p not in matched]
+    if unresolved:
+        raise RuntimeError(
+            f"Koharu could not resolve page IDs for {len(unresolved)} image(s): "
+            f"{', '.join(Path(p).name for p in unresolved[:5])}"
+        )
+
+    target_page_ids = [matched[p] for p in norm_paths]
+    return target_page_ids, imported_count, last_import_res
 
 
 def _convert_blocks(raw_blocks: list[dict[str, Any]], page_id: Any) -> list[TextBlock]:
@@ -183,46 +394,35 @@ class KoharuSession:
             return self.image_to_page_id[norm]
 
         get_project = self._core["get_project"]
-        extract_page_ids = self._core["extract_page_ids"]
-        import_paths = self._core["import_paths"]
+        opened_via_cli = False
 
         try:
-            proj_before = get_project(self.client)
+            get_project(self.client)
         except Exception as exc:
             err_msg = str(exc).lower()
             if self.auto_launch and ("no project" in err_msg or "connect" in err_msg or "unreachable" in err_msg):
-                ensure_koharu_ready(
+                ready = ensure_koharu_ready(
                     self.client,
                     [norm],
                     koharu_bin=Path(self.koharu_bin) if self.koharu_bin else None,
                     restart_for_config=False,
                     startup_timeout_sec=min(self.timeout_sec, 45.0),
                 )
-                proj_before = get_project(self.client)
+                opened_via_cli = bool(ready.get("opened_via_cli"))
             else:
                 raise
-        matched, before_ids = _match_project_pages(proj_before, [norm], extract_page_ids)
-        if norm in matched:
-            self.image_to_page_id[norm] = matched[norm]
-            return matched[norm]
 
-        import_paths(self.client, [norm])
-        self.project_imported = True
+        page_ids, imported_count, _ = _import_and_resolve_pages(
+            self.client,
+            self._core,
+            [norm],
+            chunk_size=50,
+            opened_via_cli=opened_via_cli,
+        )
+        if imported_count > 0:
+            self.project_imported = True
 
-        proj_after = get_project(self.client)
-        matched_after, after_ids = _match_project_pages(proj_after, [norm], extract_page_ids)
-        if norm in matched_after:
-            page_id = matched_after[norm]
-        else:
-            before_set = set(before_ids)
-            new_ids = [pid for pid in after_ids if pid not in before_set]
-            if new_ids:
-                page_id = new_ids[-1]
-            elif after_ids:
-                page_id = after_ids[-1]
-            else:
-                raise RuntimeError(f"Koharu project reported no pages after importing {norm}.")
-
+        page_id = page_ids[0]
         self.image_to_page_id[norm] = page_id
         return page_id
 
@@ -643,52 +843,13 @@ class KoharuEngine:
                 else:
                     client.health_check()
 
-                proj_before = core["get_project"](client)
-                matched_before, before_ids = _match_project_pages(
-                    proj_before,
+                target_page_ids, imported_count, imported_res = _import_and_resolve_pages(
+                    client,
+                    core,
                     norm_paths,
-                    core["extract_page_ids"],
+                    chunk_size=50,
+                    opened_via_cli=bool(auto_launch_info.get("opened_via_cli")),
                 )
-
-                imported_res: Any = None
-                if (
-                    auto_launch_info.get("opened_via_cli")
-                    and len(before_ids) >= len(norm_paths)
-                    and len(matched_before) < len(norm_paths)
-                ):
-                    missing_paths: list[str] = []
-                    matched_after = matched_before
-                    after_ids = before_ids
-                    target_page_ids: list[Any] = list(before_ids[-len(norm_paths):])
-                else:
-                    missing_paths = [p for p in norm_paths if p not in matched_before]
-                    if missing_paths:
-                        imported_res = core["import_paths"](client, missing_paths)
-                        proj_after = core["get_project"](client)
-                        matched_after, after_ids = _match_project_pages(
-                            proj_after,
-                            norm_paths,
-                            core["extract_page_ids"],
-                        )
-                    else:
-                        matched_after = matched_before
-                        after_ids = before_ids
-
-                    before_set = set(before_ids)
-                    new_ids = [pid for pid in after_ids if pid not in before_set]
-                    new_iter = iter(new_ids)
-                    target_page_ids = []
-                    for p in norm_paths:
-                        if p in matched_after:
-                            target_page_ids.append(matched_after[p])
-                        else:
-                            nxt = next(new_iter, None)
-                            if nxt is not None:
-                                target_page_ids.append(nxt)
-                    if not target_page_ids:
-                        target_page_ids = list(after_ids[-len(norm_paths):]) if after_ids else []
-                if not target_page_ids:
-                    raise RuntimeError("Koharu project has no target pages after import.")
 
                 stages_list = ["detect", "recognize"] + (["inpaint"] if inpaint else []) + ["translate"]
                 run_res = core["run_stages"](
@@ -705,7 +866,7 @@ class KoharuEngine:
                     "auto_launch": auto_launch_info,
                     "import": {
                         "ok": True,
-                        "imported_count": len(missing_paths),
+                        "imported_count": imported_count,
                         "page_ids": list(target_page_ids),
                         "result": imported_res,
                     },
@@ -748,6 +909,137 @@ class KoharuEngine:
             "koharu_mode": "bridge",
             "bridge_url": bridge_url,
             "bridge_stats": bridge_stats,
+            "page_ids": target_page_ids,
+            "stages": stage_summary,
+        }
+
+    def run_builtin_pipeline(
+        self,
+        image_paths: list[str],
+        *,
+        inpaint: bool = True,
+        no_render: bool = False,
+        output_dir: Optional[str] = None,
+        save_to_chinese_dir: bool = True,
+        output_format: str = "png",
+        timeout_sec: int = 3600,
+        auto_launch: Optional[bool] = None,
+        koharu_bin: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Run Koharu's native pipeline using Koharu's own configured built-in translator."""
+        if not image_paths:
+            raise ValueError("image_paths must be non-empty for Koharu builtin pipeline.")
+
+        core = _load_koharu_core()
+        eff_auto_launch = self.auto_launch if auto_launch is None else bool(auto_launch)
+        eff_koharu_bin = koharu_bin if koharu_bin is not None else self.koharu_bin
+        norm_paths = [_norm_image_key(p) for p in image_paths]
+        is_default_endpoint = is_default_koharu_mcp_url(self.mcp_url)
+
+        client = core["KoharuMcpClient"](
+            self.mcp_url,
+            timeout_sec=min(float(timeout_sec), 120.0),
+        )
+
+        probe_reachable = False
+        probe_project_open = False
+        if eff_auto_launch:
+            try:
+                client.health_check()
+                probe_reachable = True
+                try:
+                    core["get_project"](client)
+                    probe_project_open = True
+                except Exception:
+                    probe_project_open = False
+            except Exception:
+                probe_reachable = False
+                probe_project_open = False
+
+        should_launch = bool(
+            eff_auto_launch and (is_default_endpoint or not (probe_reachable and probe_project_open))
+        )
+
+        auto_launch_info: dict[str, Any] = {
+            "launched": False,
+            "restarted": False,
+            "opened_via_cli": False,
+        }
+        if should_launch:
+            ready_info = ensure_koharu_ready(
+                client,
+                norm_paths,
+                koharu_bin=Path(eff_koharu_bin) if eff_koharu_bin else None,
+                restart_for_config=False,
+                startup_timeout_sec=min(float(timeout_sec), 45.0),
+            )
+            auto_launch_info.update(ready_info)
+        else:
+            client.health_check()
+
+        target_page_ids, imported_count, imported_res = _import_and_resolve_pages(
+            client,
+            core,
+            norm_paths,
+            chunk_size=50,
+            opened_via_cli=bool(auto_launch_info.get("opened_via_cli")),
+        )
+
+        stages_list = ["detect", "recognize"] + (["inpaint"] if inpaint else []) + ["translate"]
+        run_res = core["run_stages"](
+            client,
+            stages_list,
+            target={"pages": target_page_ids},
+        )
+        run_id = run_res.get("run") if isinstance(run_res, dict) else None
+        wait_res: dict[str, Any] = {"run": run_id, "status": "done", "events": []}
+        if run_id is not None:
+            wait_res = core["wait_run"](client, run_id, timeout_sec=float(timeout_sec))
+
+        stage_summary: dict[str, Any] = {
+            "auto_launch": auto_launch_info,
+            "import": {
+                "ok": True,
+                "imported_count": imported_count,
+                "page_ids": list(target_page_ids),
+                "result": imported_res,
+            },
+            "koharu_run": {
+                "ok": True,
+                "stages": stages_list,
+                "run": run_id,
+                "status": wait_res.get("status", "done"),
+                "events_count": len(wait_res.get("events") or []),
+            },
+        }
+
+        if not no_render:
+            if output_dir:
+                dest_dir = Path(output_dir).expanduser().resolve()
+            elif save_to_chinese_dir:
+                dest_dir = Path(norm_paths[0]).parent / "Chinese"
+            else:
+                dest_dir = Path(norm_paths[0]).parent
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            export_res = core["export_pages"](
+                client,
+                dest_dir,
+                fmt=output_format or "png",
+                pages=target_page_ids,
+            )
+            stage_summary["export"] = {
+                "ok": True,
+                "output_dir": str(dest_dir),
+                "format": output_format or "png",
+                "page_ids": list(target_page_ids),
+                "result": export_res,
+            }
+
+        return {
+            "ok": True,
+            "engine": self.name,
+            "via": "builtin",
+            "koharu_mode": "builtin",
             "page_ids": target_page_ids,
             "stages": stage_summary,
         }

@@ -330,12 +330,30 @@ def _check_engine(root: Optional[Path], cli_cfg: dict[str, Any]) -> dict[str, An
     if engine_name == "koharu":
         if error == "koharu_harness_missing":
             hint = "Install the Koharu harness with `pip install -e ./koharu-harness` or switch via `config cli-set engine mtu`."
+            return _make_check(
+                "engine",
+                "error",
+                f"Engine 'koharu' missing required package: {error}",
+                details=details,
+                fix_hint=hint,
+            )
+        auto_launch_enabled = bool(cli_cfg.get("koharu_auto_launch", True))
+        mcp_hint_url = str(extra.get("mcp_url") or koharu_mcp_url or "http://127.0.0.1:7878/mcp")
+        if auto_launch_enabled:
+            hint = (
+                f"Koharu MCP is not running at {mcp_hint_url} (auto-launch is enabled and will start Koharu on demand), "
+                "or start Koharu 0.127.x manually / switch via `config cli-set engine mtu`."
+            )
+            status = "warn"
         else:
-            mcp_hint_url = str(extra.get("mcp_url") or koharu_mcp_url or "http://127.0.0.1:7878/mcp")
-            hint = f"Start Koharu 0.127.x with MCP enabled at {mcp_hint_url}, or switch via `config cli-set engine mtu`."
+            hint = (
+                f"Start Koharu 0.127.x with MCP enabled at {mcp_hint_url}, "
+                "enable `koharu_auto_launch`, or switch via `config cli-set engine mtu`."
+            )
+            status = "error"
         return _make_check(
             "engine",
-            "warn",
+            status,
             f"Engine 'koharu' not reachable: {error or detail or 'MCP unavailable'}",
             details=details,
             fix_hint=hint,

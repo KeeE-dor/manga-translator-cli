@@ -202,7 +202,19 @@ def _run_generic_engine_pipeline(
     config_overrides: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute the engine-agnostic ``EngineSession`` + ``TranslatorBackend`` pipeline."""
-    if mode not in {"cmd", "cdp", "gemlatch", "api"}:
+    eff_koharu_mode = str(koharu_mode or "bridge").strip().lower()
+    is_builtin_dispatch = (
+        (eff_koharu_mode == "builtin" or mode == "builtin")
+        and engine_backend.capabilities().supports_builtin_translate
+        and hasattr(engine_backend, "run_builtin_pipeline")
+    )
+    if not is_builtin_dispatch and mode == "agent":
+        raise ValueError(
+            f"Translation mode 'agent' (--self-translate) is not supported with engine '{engine_backend.name}' "
+            "in `pipeline run`. Use `--engine mtu`, run `extract run` / `text export` / `text import` / `render run`, "
+            "or run with `--via cdp|gemlatch|api|cmd`."
+        )
+    if not is_builtin_dispatch and mode not in {"cmd", "cdp", "gemlatch", "api"}:
         raise ValueError(
             f"Unsupported translation mode '{mode}' for engine '{engine_backend.name}'. "
             "Expected cmd, cdp, gemlatch, or api."
@@ -217,6 +229,22 @@ def _run_generic_engine_pipeline(
     effective_format = preset_cfg["output_format"]
     indices, image_paths = select_image_paths(project, pages_spec)
     merged_cfg = deep_merge_dict(project.get("config_overrides") or {}, config_overrides or {})
+
+    if is_builtin_dispatch:
+        builtin_summary = engine_backend.run_builtin_pipeline(
+            image_paths,
+            inpaint=inpaint,
+            no_render=no_render,
+            output_dir=output_dir,
+            save_to_chinese_dir=effective_chinese,
+            output_format=effective_format or "png",
+            timeout_sec=timeout_sec,
+            auto_launch=koharu_auto_launch,
+            koharu_bin=koharu_bin,
+        )
+        if isinstance(builtin_summary, dict):
+            builtin_summary.setdefault("via", "builtin")
+        return builtin_summary
 
     summary: dict[str, Any] = {
         "ok": True,

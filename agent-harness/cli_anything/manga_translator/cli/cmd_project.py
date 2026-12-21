@@ -19,6 +19,7 @@ from cli_anything.manga_translator.cli.app import (
     _resolve_page_json_path,
     cli,
 )
+from cli_anything.manga_translator.core.cli_config import load_cli_config
 from cli_anything.manga_translator.core.engine_params import (
     add_engine_param_options,
     extract_engine_overrides,
@@ -171,6 +172,7 @@ def extract() -> None:
 
 
 @extract.command("run")
+@click.option("--engine", default=None, help="Engine backend (mtu or koharu; defaults to agent_cli.engine).")
 @click.argument("inputs", nargs=-1, required=False)
 @click.option("--pages", "pages_spec", default=None, help="Page subset expression (e.g. 0,2-4).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
@@ -186,18 +188,20 @@ def extract_run(
     timeout_sec: int,
     **engine_kwargs: Any,
 ) -> None:
-    """Execute ``template+save_text`` extraction subprocess."""
+    """Execute extraction stage via the configured engine backend."""
+    effective_engine = engine_kwargs.pop("engine", None) or str(load_cli_config().get("engine") or "mtu")
     engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("extract_run")
     res = run_extract(
         proj,
+        engine=effective_engine,
         pages_spec=pages_spec,
         config_overrides=engine_overrides or None,
         overwrite=overwrite,
         timeout_sec=timeout_sec,
     )
-    _emit(state, res, f"Extract ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res['log_file']}")
+    _emit(state, res, f"Extract ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res.get('log_file') or '-'}")
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +585,7 @@ def render_presets(state: _CliState) -> None:
 
 
 @render.command("inpaint")
+@click.option("--engine", default=None, help="Engine backend (mtu or koharu; defaults to agent_cli.engine).")
 @click.argument("inputs", nargs=-1, required=False)
 @click.option("--pages", "pages_spec", default=None)
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
@@ -597,20 +602,23 @@ def render_inpaint(
     **engine_kwargs: Any,
 ) -> None:
     """Erase text using existing ``mask_raw`` fast path (or full ``inpaint_only``)."""
+    effective_engine = engine_kwargs.pop("engine", None) or str(load_cli_config().get("engine") or "mtu")
     engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("render_inpaint")
     res = run_inpaint(
         proj,
+        engine=effective_engine,
         pages_spec=pages_spec,
         config_overrides=engine_overrides or None,
         overwrite=overwrite,
         timeout_sec=timeout_sec,
     )
-    _emit(state, res, f"Inpaint ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res['log_file']}")
+    _emit(state, res, f"Inpaint ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res.get('log_file') or '-'}")
 
 
 @render.command("run")
+@click.option("--engine", default=None, help="Engine backend (mtu or koharu; defaults to agent_cli.engine).")
 @click.argument("inputs", nargs=-1, required=False)
 @click.option("--preset", default="chinese_png", show_default=True)
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False))
@@ -632,12 +640,14 @@ def render_run(
     timeout_sec: int,
     **engine_kwargs: Any,
 ) -> None:
-    """Render translated pages via ``MangaTranslator`` ``load_text`` mode."""
+    """Render translated pages via the configured engine backend."""
+    effective_engine = engine_kwargs.pop("engine", None) or str(load_cli_config().get("engine") or "mtu")
     engine_overrides = extract_engine_overrides(engine_kwargs)
     proj = _require_or_auto_project(state, inputs)
     state.session.snapshot("render_run")
     res = render_pages(
         proj,
+        engine=effective_engine,
         preset=preset,
         output_dir=output_dir,
         output_format=output_format,
@@ -646,7 +656,7 @@ def render_run(
         overwrite=overwrite,
         timeout_sec=timeout_sec,
     )
-    _emit(state, res, f"Render ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res['log_file']}")
+    _emit(state, res, f"Render ok={res['ok']} processed={res['processed']} failed={res['failed']} log={res.get('log_file') or '-'}")
 
 
 # ---------------------------------------------------------------------------
