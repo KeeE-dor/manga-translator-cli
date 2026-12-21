@@ -52,13 +52,18 @@ class TranslateReply:
 class EngineCapabilities:
     """Feature flags advertised by a vision/rendering engine backend."""
 
-    name: str
+    name: str = ""
     supports_extract: bool = True
     supports_inpaint: bool = True
     supports_render: bool = True
     supports_builtin_translate: bool = False
     supports_persistent_session: bool = False
     supports_gpu: bool = True
+    supports_concurrent_pages: bool = False
+    supports_inpaint_stage: bool = True
+    supports_external_edit: bool = False
+    supports_openai_bridge: bool = False
+    output_formats: tuple[str, ...] = ("png", "jpg", "webp")
 
 
 @dataclass(frozen=True)

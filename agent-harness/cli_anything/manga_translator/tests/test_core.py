@@ -5191,6 +5191,146 @@ def test_phase2_agent_translator_and_daemon_compat() -> None:
         assert getattr(core_daemon_mod, sym) is getattr(agent_daemon_mod, sym)
 
 
+def test_phase3a_engines_mtu_and_registry(tmp_path: Path) -> None:
+    import ast
+
+    from cli_anything.manga_translator.contracts.protocols import EngineBackend, EngineSession
+    from cli_anything.manga_translator.core import manifest as core_manifest_mod
+    from cli_anything.manga_translator.engines import (
+        MtuEngine,
+        MtuSession,
+        get_engine,
+        get_engine_capabilities,
+        list_engines,
+    )
+    from cli_anything.manga_translator.engines.mtu import reading_order as mtu_reading_order
+    from cli_anything.manga_translator.engines.mtu import worker_client as mtu_worker_client
+    from cli_anything.manga_translator.utils import manga_backend as backend_facade
+
+    # 1. Registry defaults & MTU contract
+    assert "mtu" in list_engines()
+    engine = get_engine("mtu")
+    assert isinstance(engine, MtuEngine)
+    assert isinstance(engine, EngineBackend)
+    assert engine.name == "mtu"
+
+    caps = engine.capabilities()
+    assert caps.supports_concurrent_pages is True
+    assert caps.supports_inpaint_stage is True
+    assert caps.supports_builtin_translate is True
+    assert caps.supports_external_edit is True
+    assert caps.supports_openai_bridge is False
+    assert caps.output_formats == ("png", "jpg", "webp", "psd")
+    assert get_engine_capabilities("mtu") == caps
+
+    session = engine.open_session()
+    assert isinstance(session, MtuSession)
+    assert isinstance(session, EngineSession)
+
+    # Compatibility facades point to migrated implementations
+    assert backend_facade.PersistentBackendWorker is mtu_worker_client.PersistentBackendWorker
+    assert backend_facade.run_backend_stage is mtu_worker_client.run_backend_stage
+    assert core_manifest_mod.detect_manga_panels is mtu_reading_order.detect_manga_panels
+    assert core_manifest_mod.order_regions_for_reading is mtu_reading_order.order_regions_for_reading
+
+    # read_page_blocks returns neutral TextBlock list
+    ch_dir = tmp_path / "mtu_blocks"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(
+        p0,
+        [{"text": "おはよう", "translation": "早安", "lines": [[[10, 20], [50, 20], [50, 40], [10, 40]]]}],
+    )
+    blocks = session.read_page_blocks(str(p0))
+    assert len(blocks) == 1
+    assert blocks[0].text == "おはよう"
+    assert blocks[0].translation == "早安"
+    assert blocks[0].xyxy == (10.0, 20.0, 50.0, 40.0)
+
+    # 2. worker_runtime.py exists, parses cleanly, and has no heavy top-level deps
+    pkg_root = Path(__file__).resolve().parent.parent
+    runtime_file = pkg_root / "engines" / "mtu" / "worker_runtime.py"
+    assert runtime_file.is_file()
+    ast.parse(runtime_file.read_text(encoding="utf-8"), filename=str(runtime_file))
+
+    # 3. engines/ layering & lightweight CLI import checks
+    engines_dir = pkg_root / "engines"
+    py_files = sorted(engines_dir.rglob("*.py"))
+    assert py_files
+
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    for py_file in py_files:
+        rel = py_file.relative_to(pkg_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for imp_node in _collect_top_level_imports(tree.body):
+            for mod_name in _extract_mods(imp_node):
+                for bad in forbidden_top_level:
+                    assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                        f"Forbidden top-level import {mod_name!r} in {rel}"
+                    )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for mod_name in _extract_mods(node):
+                segments = [seg for seg in mod_name.split(".") if seg]
+                assert "translators" not in segments, (
+                    f"Forbidden translators import {mod_name!r} in {rel}"
+                )
+                assert "manga_translator_cli" not in segments, (
+                    f"Forbidden CLI import {mod_name!r} in {rel}"
+                )
+                assert not (
+                    mod_name.endswith(".export")
+                    or ".core.export" in mod_name
+                    or mod_name == "core.export"
+                ), f"Forbidden core.export import {mod_name!r} in {rel}"
+                for seg in segments:
+                    if seg != "manga_translator":
+                        assert not seg.endswith("_translator"), (
+                            f"Forbidden *_translator import {mod_name!r} in {rel}"
+                        )
+
+
 
 
 
