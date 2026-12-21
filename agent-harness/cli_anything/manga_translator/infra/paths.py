@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
@@ -66,4 +67,49 @@ def find_repo_root(start_dir: Optional[str] = None) -> Path:
     raise RuntimeError(
         "Unable to locate manga-translator-cli repository root. "
         "Set MANGA_TRANSLATOR_HOME or run from inside the repository."
+    )
+
+
+def find_gemlatch_binary(explicit: Optional[str] = None) -> str:
+    """Locate the ``gemlatch`` CLI executable without hardcoded machine paths."""
+    names = ("gemlatch.exe", "gemlatch") if os.name == "nt" else ("gemlatch",)
+
+    if explicit:
+        explicit_path = Path(explicit).expanduser()
+        if explicit_path.is_file():
+            return str(explicit_path.resolve())
+        found = shutil.which(explicit)
+        if found:
+            return found
+        raise RuntimeError(f"GemLatch binary not found at explicit path: {explicit}")
+
+    env_bin = os.environ.get("GEMLATCH_BIN", "").strip()
+    if env_bin:
+        env_path = Path(env_bin).expanduser()
+        if env_path.is_file():
+            return str(env_path.resolve())
+        found = shutil.which(env_bin)
+        if found:
+            return found
+        raise RuntimeError(f"GEMLATCH_BIN={env_bin} does not point to an executable file.")
+
+    for name in ("gemlatch", *names):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    search_dirs = (
+        Path.home() / ".cargo" / "bin",
+        Path.home() / ".local" / "bin",
+        Path.home() / "bin",
+    )
+    for directory in search_dirs:
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file():
+                return str(candidate.resolve())
+
+    raise RuntimeError(
+        "Unable to locate the 'gemlatch' executable. "
+        "Add it to PATH, pass --gemlatch-bin, or set GEMLATCH_BIN."
     )

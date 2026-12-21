@@ -5593,6 +5593,152 @@ def test_phase3b_pipeline_pluggable_mock_engine_and_cdp_flush(tmp_path: Path) ->
                 ), f"Forbidden engines.mtu import {mod_name!r} in {rel}"
 
 
+def test_phase4_architecture_boundaries_ast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 4 verification: global AST layering boundaries, PEP 420 namespace, --engine CLI, doctor & config UI."""
+    import ast
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.manga_translator_cli import cli
+    from cli_anything.manga_translator.diagnostics import doctor as diag_doctor
+    from cli_anything.manga_translator.ui import config_ui as ui_config
+    from cli_anything.manga_translator.engines import registry as engine_registry
+
+    pkg_root = Path(__file__).resolve().parent.parent
+
+    # 1. PEP 420 namespace package check: agent-harness/cli_anything/__init__.py MUST NOT exist
+    assert not (pkg_root.parent / "__init__.py").exists(), (
+        "PEP 420 namespace violation: cli_anything/__init__.py must not exist"
+    )
+
+    layered_pkgs = [
+        "contracts",
+        "infra",
+        "engines",
+        "translators",
+        "pipeline",
+        "diagnostics",
+        "ui",
+        "cli",
+    ]
+    forbidden_top_level = {
+        "torch",
+        "cv2",
+        "numpy",
+        "tqdm",
+        "einops",
+        "PIL",
+        "manga_translator.config",
+    }
+
+    def _collect_top_level_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+        nodes: list[ast.AST] = []
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                nodes.append(stmt)
+            elif isinstance(stmt, ast.If):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+            elif isinstance(stmt, ast.Try):
+                nodes.extend(_collect_top_level_imports(stmt.body))
+                nodes.extend(_collect_top_level_imports(stmt.orelse))
+                nodes.extend(_collect_top_level_imports(stmt.finalbody))
+                for handler in stmt.handlers:
+                    nodes.extend(_collect_top_level_imports(handler.body))
+        return nodes
+
+    def _extract_mods(node: ast.AST) -> list[str]:
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    mods.append(f"{base}.{alias.name}" if base else alias.name)
+        return mods
+
+    def _has_pkg_segment(mod_name: str, pkg_name: str) -> bool:
+        parts = [p for p in mod_name.split(".") if p]
+        return pkg_name in parts
+
+    for layer in layered_pkgs:
+        layer_dir = pkg_root / layer
+        assert layer_dir.is_dir(), f"Missing expected package directory: {layer}"
+        py_files = sorted(layer_dir.rglob("*.py"))
+        assert py_files, f"No Python files found in {layer}/"
+
+        for py_file in py_files:
+            rel = py_file.relative_to(pkg_root).as_posix()
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+            # Top-level heavy/ML import ban across all 8 layered packages
+            for imp_node in _collect_top_level_imports(tree.body):
+                for mod_name in _extract_mods(imp_node):
+                    for bad in forbidden_top_level:
+                        assert mod_name != bad and not mod_name.startswith(f"{bad}."), (
+                            f"Forbidden top-level import {mod_name!r} in {rel}"
+                        )
+
+            # Layer dependency checks across all imports in the file
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for mod_name in _extract_mods(node):
+                    segments = [seg for seg in mod_name.split(".") if seg]
+
+                    if layer in {"contracts", "infra"}:
+                        for upper in ("engines", "translators", "pipeline", "ui", "diagnostics", "cli"):
+                            assert not _has_pkg_segment(mod_name, upper), (
+                                f"Layer violation: {rel} must not import {upper!r} ({mod_name!r})"
+                            )
+
+                    if layer == "engines":
+                        assert not _has_pkg_segment(mod_name, "translators"), (
+                            f"Layer violation: {rel} must not import 'translators' ({mod_name!r})"
+                        )
+
+                    if layer == "translators":
+                        assert not _has_pkg_segment(mod_name, "engines"), (
+                            f"Layer violation: {rel} must not import 'engines' ({mod_name!r})"
+                        )
+
+                    if layer == "pipeline":
+                        assert "manga_translator_cli" not in segments, (
+                            f"Layer violation: {rel} must not import manga_translator_cli ({mod_name!r})"
+                        )
+                        assert not _has_pkg_segment(mod_name, "cli"), (
+                            f"Layer violation: {rel} must not import 'cli' ({mod_name!r})"
+                        )
+                        assert "engines.mtu" not in mod_name and not (
+                            len(segments) >= 2 and any(
+                                segments[i] == "engines" and segments[i + 1] == "mtu"
+                                for i in range(len(segments) - 1)
+                            )
+                        ), f"Layer violation: {rel} must not directly import engines.mtu ({mod_name!r})"
+
+    # 2. CLI pipeline run --help exposes --engine
+    runner = CliRunner()
+    res = runner.invoke(cli, ["pipeline", "run", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--engine" in res.output
+
+    # 3. Diagnostics doctor includes engine health check
+    engine_check = diag_doctor._check_engine(tmp_path, {"engine": "mtu"})
+    assert engine_check["name"] == "engine"
+    assert engine_check["status"] == "ok"
+    assert engine_check["details"]["engine"] == "mtu"
+    assert "mtu" in engine_check["details"]["available_engines"]
+
+    # 4. Config UI schema dynamically includes agent_cli.engine choices from engines.registry
+    schema = ui_config.build_config_ui_schema()
+    engine_field = next(p for p in schema["params"] if p["name"] == "agent_cli.engine")
+    assert engine_field["choices"] == engine_registry.list_engines()
+    assert "mtu" in engine_field["choices"]
+
+
+
 
 
 

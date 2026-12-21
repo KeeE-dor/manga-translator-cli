@@ -50,6 +50,7 @@ DEPRECATED_AGENT_CLI_KEYS: frozenset[str] = frozenset(
 )
 
 DEFAULT_CLI_CONFIG: dict[str, Any] = {
+    "engine": "mtu",
     "via": "agent",
     "concurrent": True,
     "prompt_file": None,
