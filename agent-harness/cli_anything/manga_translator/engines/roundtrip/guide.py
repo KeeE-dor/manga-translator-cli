@@ -15,7 +15,41 @@ DEFAULT_ROUNDTRIP_PROMPT: str = (
     "没有角标的字也要翻译；是否有框以原图为准，不能自行加框。不要裁切、旋转或重排。"
 )
 
-_RED_CORNER_RGB: tuple[int, int, int] = (238, 28, 39)
+
+def page_prompt(regions, width, height):
+    hints = [
+        DEFAULT_ROUNDTRIP_PROMPT,
+        "请用准确、自然的简体中文。先确定每句译文，再按完整汉字排版。笔画清楚，字间留白，"
+        "长句优先换行或精简，避免挤压、断笔、重叠、伪字和残留日文。仅返回一张清晰的图片。",
+    ]
+    groups = {}
+    for region in regions:
+        kind = region["guide_kind"]
+        if kind == "open" and region["label"] == "sfx":
+            kind = "sfx"
+        x, y, u, v = region["bbox_xyxy"]
+        groups.setdefault(kind, []).append(
+            f"({(x+u)*50/width:.1f}%,{(y+v)*50/height:.1f}%)"
+        )
+    labels = {
+        "textbox": "方形文本框",
+        "bubble": "气泡",
+        "open": "无框文字",
+        "sfx": "拟声词",
+        "margin": "疑似页码",
+        "review": "按原图判断",
+    }
+    if groups:
+        hints.append(
+            "位置仅供定位，不要画出数字或标记。坐标为从左上角起算的中心点（横向，纵向）。"
+        )
+        for kind, coords in groups.items():
+            hints.append(labels[kind] + "：" + "、".join(coords[:12]))
+    if "margin" in groups:
+        hints.append("疑似页码请保持原样。")
+    if "open" in groups or "sfx" in groups:
+        hints.append("无框文字和拟声词保留原方向、倾角与位置，不添加外框。")
+    return "\n".join(hints)
 
 
 def _clamp_bbox(
@@ -402,7 +436,7 @@ def build_guide_image(
     prompt_text = (
         str(prompt).strip()
         if prompt and str(prompt).strip()
-        else DEFAULT_ROUNDTRIP_PROMPT
+        else page_prompt(normalized_regions, w, h)
     )
     manifest = {
         "image_size": [int(w), int(h)],

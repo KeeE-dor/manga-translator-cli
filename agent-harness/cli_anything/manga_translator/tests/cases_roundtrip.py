@@ -75,7 +75,7 @@ def test_roundtrip_guide_generation_and_red_corners() -> None:
 
     guide, coverage, manifest, prompt = build_guide_image(src, [r_bubble, r_open])
     assert guide.shape == src.shape
-    assert prompt == DEFAULT_ROUNDTRIP_PROMPT
+    assert prompt.startswith(DEFAULT_ROUNDTRIP_PROMPT)
     assert len(manifest["regions"]) == 2
 
     # Uncovered area far from regions must be pure white (255, 255, 255)

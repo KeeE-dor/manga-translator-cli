@@ -53,3 +53,24 @@ def test_roundtrip_group_and_margin():
     assert meta["regions"][1]["marker_group"] == 0
     assert meta["regions"][2]["guide_kind"] == "margin"
     assert meta["regions"][2]["red_corners_drawn"] == 0
+
+
+def test_roundtrip_per_page_prompt(tmp_path, monkeypatch):
+    from cli_anything.manga_translator.engines.roundtrip import engine
+    from pathlib import Path
+
+    def detect(path, **kwargs):
+        x = int(path.stem) * 100
+        return [{"bbox_xyxy": [x, 100, x + 50, 180], "open_text": True}], "mtu"
+
+    monkeypatch.setattr(engine, "detect_regions_auto", detect)
+    paths = [tmp_path / f"{i}.png" for i in (1, 2)]
+    for path in paths:
+        Image.new("RGB", (500, 600)).save(path)
+    backend = engine.RoundtripEngine()
+    pages = backend.export_guides(paths, tmp_path)["pages"]
+    prompts = [Path(p["prompt_file"]).read_text(encoding="utf8") for p in pages]
+    assert "25.0%" in prompts[0] and "45.0%" in prompts[1]
+    assert "45.0%" not in prompts[0] and "25.0%" not in prompts[1]
+    custom = backend.export_guides(paths, tmp_path, prompt="custom")["pages"]
+    assert all(Path(p["prompt_file"]).read_text().strip() == "custom" for p in custom)

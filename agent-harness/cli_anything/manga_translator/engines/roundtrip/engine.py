@@ -208,7 +208,10 @@ class RoundtripEngine:
                 regions,
                 prompt=prompt,
             )
-            final_prompt = prompt_text
+            page_file = guide_dir / f"{img_path.stem}.prompt.txt"
+            page_file.write_text(prompt_text + "\n", encoding="utf-8")
+            if not pages_out:
+                final_prompt = prompt_text
 
             guide_png = guide_dir / f"{img_path.stem}.png"
             _save_rgb(guide_rgb, guide_png, fmt="png")
@@ -233,11 +236,12 @@ class RoundtripEngine:
                     "region_count": len(manifest["regions"]),
                     "guide_path": str(guide_png),
                     "manifest_path": str(manifest_json),
+                    "prompt_file": str(page_file),
                 }
             )
 
         prompt_file = guide_dir / "prompt.txt"
-        if not final_prompt:
+        if len(pages_out) != 1:
             from cli_anything.manga_translator.engines.roundtrip.guide import DEFAULT_ROUNDTRIP_PROMPT
 
             final_prompt = str(prompt).strip() if prompt and str(prompt).strip() else DEFAULT_ROUNDTRIP_PROMPT
@@ -436,7 +440,6 @@ class RoundtripEngine:
             raise ValueError("image_translate_fn callback is required for roundtrip --via cdp.")
 
         returned_dir.mkdir(parents=True, exist_ok=True)
-        prompt_text = Path(export_res["prompt_file"]).read_text(encoding="utf-8").strip()
 
         returned_map: dict[str, Path] = {}
         succeeded_paths: list[Path] = []
@@ -450,6 +453,7 @@ class RoundtripEngine:
             stem = str(entry["stem"])
             img_path = Path(entry["image_path"])
             guide_png = Path(entry["guide_path"])
+            prompt_text = Path(entry["prompt_file"]).read_text(encoding="utf-8").strip()
             returned_png = returned_dir / f"{stem}.png"
 
             if returned_png.is_file() and returned_png.stat().st_size > 0 and not overwrite:
