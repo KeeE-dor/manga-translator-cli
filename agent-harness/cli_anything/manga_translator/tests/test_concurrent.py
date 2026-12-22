@@ -311,3 +311,34 @@ def test_koharu_denied_port_fails_before_launch(monkeypatch):
     with pytest.raises(RuntimeError, match="7878.*10013"):
         launcher.ensure_koharu_ready(SimpleNamespace(mcp_url="http://localhost:7878/mcp"), [])
     launcher._check_mcp_bind("localhost", 18000)
+
+
+def test_external_cdp_preflight_stops_before_send():
+    from types import SimpleNamespace
+    import pytest
+    from cli_anything.manga_translator.pipeline import external_cdp as ext
+    offline = SimpleNamespace(ok=False, detail="offline", error="cdp_unreachable")
+    translator = SimpleNamespace(health_check=lambda **kw: offline,
+                                 send_batch=lambda *a, **kw: pytest.fail("unexpected send"))
+    with pytest.raises(ext.WebCdpError) as exc:
+        ext.translate_pages(translator, {1: [(0, "text")]}, batch_pages=5,
+                            max_retries=3, target_lang="CHS", prompt_file=None, timeout=30)
+    assert exc.value.error == "cdp_unreachable"
+
+
+def test_backend_requires_dependencies_even_with_package(monkeypatch):
+    from cli_anything.manga_translator.engines.mtu import worker_client
+    monkeypatch.setattr(worker_client.importlib.util, "find_spec",
+                        lambda name: None if name == "torch" else object())
+    assert not worker_client._current_env_has_backend(None)
+
+
+def test_cache_metrics_distinguish_absent_and_reported():
+    from cli_anything.manga_translator.pipeline.concurrent_runner import _Pipeline
+    runner = object.__new__(_Pipeline)
+    runner.cache_stats_available = False
+    runner.cache_hits = 0
+    runner._record_cache_hits({"cached_tokens": 100})
+    assert not runner.cache_stats_available
+    runner._record_cache_hits({"cache_hits": 3})
+    assert runner.cache_stats_available and runner.cache_hits == 3

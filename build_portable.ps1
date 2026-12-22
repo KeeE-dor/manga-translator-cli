@@ -153,17 +153,32 @@ if ([string]::IsNullOrWhiteSpace($EnvDir)) {
             }
         } catch { }
     }
+    if (-not $components.MTU) {
+        $localEnv = Join-Path $RepoRoot (".venv-" + $EngineProfile.ToLowerInvariant())
+        $candidates = @($localEnv) + $candidates
+    }
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath (Join-Path $c "python.exe"))) {
+        if ($c -and ((Test-Path -LiteralPath (Join-Path $c "python.exe")) -or
+                ((Test-Path -LiteralPath (Join-Path $c "pyvenv.cfg")) -and
+                 (Test-Path -LiteralPath (Join-Path $c "Scripts\python.exe"))))) {
             $EnvDir = $c
             break
         }
     }
 }
-if ([string]::IsNullOrWhiteSpace($EnvDir) -or -not (Test-Path -LiteralPath (Join-Path $EnvDir "python.exe"))) {
-    throw "Could not locate Python environment (python.exe). Pass -EnvDir '<path-to-manga-env>'."
-}
+if ([string]::IsNullOrWhiteSpace($EnvDir)) { throw "Pass -EnvDir with a Python environment." }
 $EnvDir = (Resolve-Path -LiteralPath $EnvDir).Path
+$runtimeDir = $EnvDir
+if (Test-Path -LiteralPath (Join-Path $EnvDir "pyvenv.cfg")) {
+    # A Windows venv launcher depends on its base interpreter. Stage that runtime
+    # separately and include only the virtual environment's installed packages.
+    $venvPython = Join-Path $EnvDir "Scripts\python.exe"
+    $runtimeDir = & $venvPython -I -c "import sys; print(sys.base_prefix)"
+    if ($LASTEXITCODE -ne 0 -or -not $runtimeDir) { throw "Cannot resolve base Python for $EnvDir" }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $runtimeDir "python.exe"))) {
+    throw "Missing base interpreter in $runtimeDir."
+}
 Write-Host "Source Env : $EnvDir" -ForegroundColor Green
 Write-Host "Repo Root  : $RepoRoot" -ForegroundColor Green
 Write-Host "Output Dir : $OutputDir" -ForegroundColor Green
@@ -185,11 +200,18 @@ New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
 
 # 2. Copy Python environment (excluding caches & test suites)
 Write-Step "2/6 Copying Python environment (this may take 1-2 minutes)"
+$runtimeExcludes = @("__pycache__", "pkgs", "test", "tests", ".pytest_cache", "node_modules")
+if ($runtimeDir -ne $EnvDir) { $runtimeExcludes += @("site-packages", "Scripts", "envs") }
 Invoke-Robocopy `
-    -Source $EnvDir `
+    -Source $runtimeDir `
     -Destination $StagePython `
-    -ExcludeDirs @("__pycache__", "pkgs", "test", "tests", ".pytest_cache", "node_modules") `
+    -ExcludeDirs $runtimeExcludes `
     -ExcludeFiles @("*.pyc", "*.pyo", "*.pdb")
+
+if ($runtimeDir -ne $EnvDir) {
+    Invoke-Robocopy -Source (Join-Path $EnvDir "Lib\site-packages") -Destination (Join-Path $StagePython "Lib\site-packages") -ExcludeDirs @("__pycache__", ".pytest_cache")
+    New-Item -ItemType Directory -Path (Join-Path $StagePython "Scripts") -Force | Out-Null
+}
 
 # Remove hardcoded editable / launcher artifacts that point to the build machine
 $sitePackages = Join-Path $StagePython "Lib\site-packages"

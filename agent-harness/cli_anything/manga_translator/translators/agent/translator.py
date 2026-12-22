@@ -244,7 +244,6 @@ def _build_batch_descriptor(
     page_rows: dict[int, list[tuple[int, str]]] = {}
     page_line_counts: dict[int, dict[int, int]] = {}
     cached_patch: dict[int, dict[int, dict[str, str]]] = {}
-    cache_hits = 0
 
     missing_pair_set: Optional[set[tuple[int, int]]] = None
     if retry_missing_info is not None:
@@ -275,7 +274,6 @@ def _build_batch_descriptor(
             page_line_counts[pidx] = lc_map
 
     state["current_cached_patch"] = {str(k): v for k, v in cached_patch.items()}
-    state["cache_hits"] = int(state.get("cache_hits") or 0) + cache_hits
 
     tsv_text = format_compact_tsv(
         {},
@@ -353,7 +351,7 @@ def _build_batch_descriptor(
         "total_batches": len(batches),
         "pages": page_indices,
         "region_count": len(expected_regions),
-        "cache_hits_in_batch": cache_hits,
+        "cache_hits_in_batch": 0, "cache_stats_available": False,
         "source_tsv_file": str(tsv_file),
         "source_tsv": tsv_text,
         "prompt_file": prompt_file,
@@ -377,7 +375,7 @@ def _build_batch_descriptor(
             "total_batches": len(batches),
             "pages": page_indices,
             "region_count": len(expected_regions),
-            "cache_hits_in_batch": cache_hits,
+            "cache_hits_in_batch": 0, "cache_stats_available": False,
             "retry_missing": bool(retry_missing_info),
             "source_tsv": tsv_text,
             "matched_glossary": matched_glossary,
@@ -461,7 +459,7 @@ def _finalize_agent_session(
         "status": "aborted" if aborted else "completed",
         "completed_pages": list(state.get("completed_pages") or []),
         "rendered_paths": list(state.get("rendered_paths") or []),
-        "cache_hits": int(state.get("cache_hits") or 0),
+        "cache_hits": int(state.get("cache_hits") or 0), "cache_stats_available": False,
         "extracted_terms_count": int(state.get("extracted_terms_count") or 0),
         "saved_glossary_path": saved_glossary_path,
         "log_file": state.get("log_file", ""),

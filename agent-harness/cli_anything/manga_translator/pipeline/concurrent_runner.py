@@ -419,6 +419,7 @@ class _Pipeline:
             else max(0, int(self.context_size))
         )
         self.cache_hits = 0
+        self.cache_stats_available = False
         self.extracted_pages = 0
         self.translated_pages = 0
         self.rendered_pages = 0
@@ -639,6 +640,7 @@ class _Pipeline:
                 self.extracted_terms_count += self.session_glossary.merge_terms(fb_terms)
             retry_block = extract_translation_block(retry_report)
             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
+            self._record_cache_hits(retry_report)
             fb_raw_reply = str(retry_report.get("summary") or "") if isinstance(retry_report, dict) else ""
             if retry_refusal:
                 last_refusal = True
@@ -799,6 +801,13 @@ class _Pipeline:
             batch.uncached_pages_map[pidx] = rows
             batch.uncached_line_counts_map[pidx] = {rid: counts[rid] for rid, _ in rows}
 
+    def _record_cache_hits(self, report):
+        # Count only explicit translation-cache hits, never cached tokens or existing edits.
+        hits = report.get("cache_hits") if isinstance(report, dict) else None
+        if type(hits) is int and hits >= 0:
+            self.cache_stats_available = True
+            self.cache_hits += hits
+
     def _send_batch(self, batch: TranslationBatch) -> None:
         batch_refusal = False
         batch.batch_obj = build_batch_payload(
@@ -947,6 +956,7 @@ class _Pipeline:
         batch.last_refusal = batch_refusal or ((not block) and _is_moderation_refusal(report))
         batch.last_tool_error = (not block) and _is_transient_tool_error(report)
         batch.missing_info = find_missing_entries(batch.batch_obj, batch.translation_patch)
+        self._record_cache_hits(report)
         main_raw_reply = str(report.get("summary") or "") if isinstance(report, dict) else ""
         append_gemlatch_log(
             self.log_path,
@@ -1110,6 +1120,7 @@ class _Pipeline:
             _merge_patch(batch.translation_patch, br_patch)
             batch.last_refusal = retry_batch_refusal or ((not br_block) and _is_moderation_refusal(br_report))
             batch.missing_info = find_missing_entries(batch.batch_obj, batch.translation_patch)
+            self._record_cache_hits(br_report)
             br_raw_reply = str(br_report.get("summary") or "") if isinstance(br_report, dict) else ""
             append_gemlatch_log(
                 self.log_path,
@@ -1324,6 +1335,7 @@ class _Pipeline:
                 self.extracted_terms_count += self.session_glossary.merge_terms(rr_terms)
             retry_block = extract_translation_block(retry_report)
             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
+            self._record_cache_hits(retry_report)
             rr_raw_reply = str(retry_report.get("summary") or "") if isinstance(retry_report, dict) else ""
             if retry_refusal:
                 batch.last_refusal = True
@@ -1664,7 +1676,7 @@ class _Pipeline:
                 "extracted_pages": self.extracted_pages,
                 "translated_pages": self.translated_pages,
                 "rendered_pages": self.rendered_pages,
-                "cache_hits": self.cache_hits,
+                "cache_hits": self.cache_hits, "cache_stats_available": self.cache_stats_available,
                 "skipped_pages": len(self.skipped_pages),
                 "failed_pages": len(self.failed_pages),
                 "extracted_terms_count": self.extracted_terms_count,
@@ -1685,7 +1697,7 @@ class _Pipeline:
             "extracted_pages": self.extracted_pages,
             "translated_pages": self.translated_pages,
             "rendered_pages": self.rendered_pages,
-            "cache_hits": self.cache_hits,
+            "cache_hits": self.cache_hits, "cache_stats_available": self.cache_stats_available,
             "skipped_pages": self.skipped_pages,
             "failed_pages": self.failed_pages,
             "extracted_terms_count": self.extracted_terms_count,
@@ -1703,7 +1715,7 @@ class _Pipeline:
                 translate_stage_key: {
                     "ok": not any(f.get("stage") == "translate" for f in self.failed_pages),
                     "translated_pages": self.translated_pages,
-                    "cache_hits": self.cache_hits,
+                    "cache_hits": self.cache_hits, "cache_stats_available": self.cache_stats_available,
                     "skipped_pages": self.skipped_pages,
                 },
                 "render": {

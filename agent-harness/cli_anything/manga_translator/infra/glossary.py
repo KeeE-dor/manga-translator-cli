@@ -133,7 +133,6 @@ def _normalize_entry_dict(item: Any, default_cat: str) -> list[dict[str, Any]]:
         return out
     orig = str(item.get("original") or item.get("source") or item.get("src") or "").strip()
     trans = str(item.get("translation") or item.get("target") or item.get("dst") or "").strip()
-    cat = _canonical_category(item.get("category") or default_cat)
     if orig and trans:
         entry: dict[str, Any] = {"original": orig, "translation": trans}
         if item.get("note"):

@@ -247,14 +247,10 @@ def _conda_env_python(env_dir: Path) -> Optional[Path]:
 
 def _current_env_has_backend(repo_root: Optional[Path]) -> bool:
     """Return True if the active Python interpreter appears able to run MangaTranslator."""
-    if importlib.util.find_spec("manga_translator") is not None:
-        return True
-    if repo_root is not None and _is_repo_root(repo_root):
-        has_deps = all(
-            importlib.util.find_spec(pkg) is not None for pkg in ("torch", "cv2", "pydantic")
-        )
-        return has_deps
-    return False
+    present = importlib.util.find_spec("manga_translator") is not None
+    if not present and not (repo_root is not None and _is_repo_root(repo_root)):
+        return False
+    return all(importlib.util.find_spec(pkg) is not None for pkg in ("torch", "cv2", "pydantic"))
 
 
 def _probe_conda_manga_env() -> Optional[str]:

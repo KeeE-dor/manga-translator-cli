@@ -19,10 +19,17 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
     pages = list(rows)
     initial_batches = [pages[offset : offset + limit] for offset in range(0, len(pages), limit)]
     total = len(initial_batches)
+    check = getattr(translator, "health_check", None)
+    if pages and callable(check):
+        status = check(timeout_sec=min(5.0, timeout))
+        if not status.ok:
+            raise WebCdpError(status.detail or "CDP is unavailable",
+                              error=status.error or "cdp_unreachable")
+    # load_prompt_instructions discovers the project root for default prompts.
     instructions = load_prompt_instructions(prompt_file)
     translated: dict[int, dict[int, Any]] = {}
     stats = {
-        "ok": True,
+        "ok": False,
         "provider": "cdp",
         "pages": len(pages),
         "dedup_entries": 0,
@@ -81,4 +88,5 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
                 if attempt >= max_retries:
                     raise ValueError(f"CDP missing translations on page {page}: {[r[0] for r in missing]}")
                 send({page: missing}, index, True, attempt + 1 < max_retries)
+    stats["ok"] = True
     return {"pages": translated, "dedup": {}}, stats

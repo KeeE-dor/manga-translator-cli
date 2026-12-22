@@ -1,8 +1,5 @@
 """Folirina guide markers. Copyright (c) 2026 Amster-Ilvil, MIT, see FOLIRINA_LICENSE.txt."""
 
-import numpy as np
-import cv2 as cv
-
 
 def cover(a, b):
     x, y, r, d = a
@@ -25,6 +22,9 @@ def open_region(r):
 
 def guide_region_kind(source, r):
     """Classify translation hints only; no changes to export or paste geometry."""
+    import cv2 as cv
+    import numpy as np
+
     if r.get("focus_review"):
         return "review"
     outline = r.get("export_outline")
@@ -69,6 +69,9 @@ def guide_region_kind(source, r):
 
 def _corners(box, occupied, *, arm, thick):
     """Reserve isolated L marks; no overlays on any original exported pixels."""
+    import cv2 as cv
+    import numpy as np
+
     x, y, u, v = box
     h, w = occupied.shape
     result = []
@@ -108,6 +111,9 @@ def _corners(box, occupied, *, arm, thick):
 
 
 def render_guide(src, coverage, regions, *, marked_only=None):
+    import cv2 as cv
+    import numpy as np
+
     h, w = coverage.shape
     canvas = np.full_like(src, 255)
     canvas[coverage] = src[coverage]

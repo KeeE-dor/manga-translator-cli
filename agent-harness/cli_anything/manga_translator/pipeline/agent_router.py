@@ -2,44 +2,13 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
-import os
-import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from cli_anything.manga_translator.infra.lifecycle import is_pid_alive as _is_pid_alive
 from cli_anything.manga_translator.engines.registry import get_engine
 from cli_anything.manga_translator.translators.agent import translator as mtu_agent_translator
-
-
-def _is_pid_alive(pid: int) -> bool:
-    try:
-        pid_int = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid_int <= 0:
-        return False
-    if sys.platform == "win32":
-        try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            handle = kernel32.OpenProcess(0x1000, False, pid_int)
-            if not handle:
-                return False
-            try:
-                exit_code = ctypes.c_ulong(0)
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return int(exit_code.value) == 259  # STILL_ACTIVE
-                return False
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    try:
-        os.kill(pid_int, 0)
-        return True
-    except OSError:
-        return False
 
 
 def _koharu_session_alive(session_path: Path) -> bool:
