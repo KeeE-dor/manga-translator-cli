@@ -442,6 +442,7 @@ class RoundtripEngine:
         succeeded_paths: list[Path] = []
         cached_pages: list[str] = []
         generated_pages: list[str] = []
+        image_quality = {}
         cdp_failed_pages: list[dict[str, Any]] = []
         attempts = max(1, int(max_retries) + 1)
 
@@ -461,13 +462,15 @@ class RoundtripEngine:
             ok_page = False
             for _attempt in range(attempts):
                 try:
-                    image_translate_fn(
+                    result = image_translate_fn(
                         guide_png,
                         prompt_text,
                         returned_png,
                         timeout_sec=int(timeout_sec),
                     )
                     if returned_png.is_file() and returned_png.stat().st_size > 0:
+                        if isinstance(result, dict) and result.get("image_quality"):
+                            image_quality[stem] = result["image_quality"]
                         ok_page = True
                         break
                     last_err = "image_translate_fn did not write returned image"
@@ -520,6 +523,7 @@ class RoundtripEngine:
             "via": "cdp",
             "cached_pages": cached_pages,
             "generated_pages": generated_pages,
+            "image_quality": image_quality,
             "failed_pages": all_failed,
             "failed": len(all_failed),
             "ok": len(all_failed) == 0 and int(apply_res.get("applied") or 0) > 0,
@@ -538,6 +542,7 @@ class RoundtripEngine:
             "report_path": str(report_path),
             "cached_pages": cached_pages,
             "generated_pages": generated_pages,
+            "image_quality": image_quality,
             "applied": final_report["applied"],
             "failed_pages": all_failed,
             "pages": apply_res.get("pages") or [],

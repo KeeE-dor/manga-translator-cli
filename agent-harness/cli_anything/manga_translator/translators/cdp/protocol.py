@@ -1236,6 +1236,8 @@ async def _run_cdp_image_interaction(
     if "input[type='file']" not in file_sels:
         file_sels.append("input[type='file']")
     new_chat_url = str(profile.get("new_chat_url") or "")
+    if site_key == "gemini":
+        new_chat_url = "https://gemini.google.com/image"
 
     try:
         async with websockets.connect(ws_url, max_size=64 * 1024 * 1024) as ws:
@@ -1245,31 +1247,57 @@ async def _run_cdp_image_interaction(
             await cdp.send("DOM.enable")
 
             cur_url = str(await cdp.eval_js("location.href") or "")
-            if not continue_chat and new_chat_url and cur_url and not cur_url.startswith(new_chat_url):
+            if (
+                not continue_chat
+                and new_chat_url
+                and cur_url
+                and cur_url.split("?", 1)[0].rstrip("/") != new_chat_url.split("?", 1)[0].rstrip("/")
+            ):
                 try:
                     await cdp.send("Page.navigate", {"url": new_chat_url}, timeout=30.0)
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.5)
                 except Exception:
                     pass
 
-            # Snapshot existing response images before sending
-            before_imgs_js = f"""
+            # Wait up to 30s for input box to mount (essential for freshly created tabs)
+            input_ready_js = f"""
             (() => {{
-                const sels = {json.dumps(resp_sels)};
-                const srcs = [];
+                const sels = {json.dumps(input_sels)};
                 for (const s of sels) {{
-                    for (const root of document.querySelectorAll(s)) {{
-                        for (const img of root.querySelectorAll('img')) {{
-                            if (img.src) srcs.push(img.src);
-                        }}
+                    const el = document.querySelector(s);
+                    if (el) {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 10 && r.height > 10) return true;
                     }}
                 }}
-                return srcs;
+                return false;
             }})()
             """
-            before_srcs = set(await cdp.eval_js(before_imgs_js) or [])
+            ready_deadline = time.monotonic() + min(30.0, float(effective_timeout))
+            input_mounted = False
+            while time.monotonic() < ready_deadline:
+                try:
+                    if bool(await cdp.eval_js(input_ready_js)):
+                        input_mounted = True
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+            if not input_mounted:
+                cur_url = str(await cdp.eval_js("location.href") or cur_url)
+                if _is_login_url(cur_url):
+                    raise WebCdpError(
+                        f"Login required on '{site_key}' ({cur_url}). Please sign in first.",
+                        exit_code=12,
+                        error="cdp_login_required",
+                    )
+                raise WebCdpError(
+                    f"Input box did not become ready on '{site_key}' ({cur_url}).",
+                    exit_code=12,
+                    error="cdp_input_not_ready",
+                )
 
-            # Upload guide image via DOM.setFileInputFiles
+            # Upload guide image: try DOM.setFileInputFiles first, then ClipboardEvent('paste') fallback
             doc = await cdp.send("DOM.getDocument", {"depth": -1})
             root_id = int((doc.get("root") or {}).get("nodeId") or 0)
             uploaded = False
@@ -1283,14 +1311,97 @@ async def _run_cdp_image_interaction(
                             {"nodeId": nid, "files": [str(guide_image_path.resolve())]},
                         )
                         uploaded = True
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(1.5)
                         break
+
+            if not uploaded:
+                guide_b64 = base64.b64encode(guide_image_path.read_bytes()).decode("ascii")
+                guide_name = guide_image_path.name
+                mime = {
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".webp": "image/webp",
+                }.get(guide_image_path.suffix.lower(), "image/png")
+                paste_js = f"""
+                (() => {{
+                    const sels = {json.dumps(input_sels)};
+                    let target = null;
+                    for (const s of sels) {{
+                        const el = document.querySelector(s);
+                        if (el) {{
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 10 && r.height > 10) {{
+                                target = el;
+                                break;
+                            }}
+                        }}
+                    }}
+                    if (!target) return {{ ok: false, reason: 'no_input_target' }};
+                    target.focus();
+                    const b64 = {json.dumps(guide_b64)};
+                    const bin = atob(b64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    const file = new File([bytes], {json.dumps(guide_name)}, {{ type: {json.dumps(mime)} }});
+                    const dt = new DataTransfer();
+                    dt.items.add(file);
+                    const pasteEvt = new ClipboardEvent('paste', {{
+                        bubbles: true,
+                        cancelable: true,
+                        clipboardData: dt,
+                    }});
+                    target.dispatchEvent(pasteEvt);
+                    return {{ ok: true, method: 'paste' }};
+                }})()
+                """
+                paste_res = await cdp.eval_js(paste_js, timeout=30.0)
+                if isinstance(paste_res, dict) and paste_res.get("ok"):
+                    uploaded = True
+                    # Wait for Gemini to process and show the attached image thumbnail
+                    preview_sels = list(profile.get("attachment_preview_selectors") or [
+                        "img[src^='blob:']",
+                        "img[src^='data:image']",
+                        "[data-test-id*='upload']",
+                        ".file-preview",
+                        "uploader-file-preview",
+                    ])
+                    wait_prev_js = f"""
+                    (() => {{
+                        const sels = {json.dumps(preview_sels)};
+                        for (const s of sels) {{
+                            const nodes = document.querySelectorAll(s);
+                            if (nodes.length > 0) return nodes.length;
+                        }}
+                        return 0;
+                    }})()
+                    """
+                    prev_deadline = time.monotonic() + 8.0
+                    while time.monotonic() < prev_deadline:
+                        try:
+                            if int(await cdp.eval_js(wait_prev_js) or 0) > 0:
+                                break
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.4)
+                    await asyncio.sleep(1.5)
+
             if not uploaded:
                 raise WebCdpError(
-                    f"Failed to locate file input to upload guide image on '{site_key}'.",
+                    f"Failed to locate file input or paste guide image on '{site_key}'.",
                     exit_code=12,
                     error="cdp_upload_failed",
                 )
+
+            # Snapshot ALL existing <img> srcs AFTER upload so user attachment preview is excluded
+            before_imgs_js = """
+            (() => {
+                return Array.from(document.querySelectorAll('img'))
+                    .map(img => img.currentSrc || img.src || '')
+                    .filter(Boolean);
+            })()
+            """
+            before_srcs = set(await cdp.eval_js(before_imgs_js) or [])
 
             # Focus input and insert prompt
             focus_js = f"""
@@ -1298,9 +1409,12 @@ async def _run_cdp_image_interaction(
                 const sels = {json.dumps(input_sels)};
                 for (const s of sels) {{
                     const el = document.querySelector(s);
-                    if (el && el.offsetParent !== null) {{
-                        el.focus();
-                        return true;
+                    if (el) {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 10 && r.height > 10) {{
+                            el.focus();
+                            return true;
+                        }}
                     }}
                 }}
                 return false;
@@ -1313,6 +1427,7 @@ async def _run_cdp_image_interaction(
                     error="cdp_focus_failed",
                 )
             await cdp.send("Input.insertText", {"text": prompt_text}, timeout=30.0)
+            await asyncio.sleep(0.8)
 
             click_send_js = f"""
             (() => {{
@@ -1320,6 +1435,15 @@ async def _run_cdp_image_interaction(
                 for (const s of sels) {{
                     const btn = document.querySelector(s);
                     if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                        const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                        if (aria.includes('deselect')) continue;
+                        btn.click();
+                        return true;
+                    }}
+                }}
+                for (const btn of document.querySelectorAll('button')) {{
+                    const aria = (btn.getAttribute('aria-label') || '');
+                    if (/^send|submit|发送/i.test(aria) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
                         btn.click();
                         return true;
                     }}
@@ -1338,10 +1462,9 @@ async def _run_cdp_image_interaction(
                     {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
                 )
 
-            # Poll for a new generated image in response area and extract as data URL
+            # Poll for a new generated image anywhere in document (compatible with React/StyleX Gemini Web)
             poll_img_js = f"""
-            (async () => {{
-                const respSels = {json.dumps(resp_sels)};
+            (() => {{
                 const stopSels = {json.dumps(stop_sels)};
                 const beforeSet = new Set({json.dumps(sorted(before_srcs))});
                 let busy = false;
@@ -1349,62 +1472,60 @@ async def _run_cdp_image_interaction(
                     const el = document.querySelector(s);
                     if (el && el.offsetParent !== null) {{ busy = true; break; }}
                 }}
-                let lastText = '';
-                const candidates = [];
-                for (const s of respSels) {{
-                    for (const root of document.querySelectorAll(s)) {{
-                        const txt = (root.innerText || '').trim();
-                        if (txt) lastText = txt;
-                        for (const img of root.querySelectorAll('img')) {{
-                            const src = img.currentSrc || img.src || '';
-                            if (!src || beforeSet.has(src)) continue;
-                            const w = img.naturalWidth || img.width || 0;
-                            const h = img.naturalHeight || img.height || 0;
-                            if (img.complete && (src.startsWith('data:image/') || (w >= 64 && h >= 64))) {{
-                                candidates.push({{ img, src, w, h }});
-                            }}
+                if (!busy) {{
+                    for (const btn of document.querySelectorAll('button')) {{
+                        const label = (btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || '');
+                        if (/\\bstop\\b|停止/i.test(label) && btn.offsetParent !== null) {{
+                            busy = true;
+                            break;
                         }}
                     }}
                 }}
-                if (!candidates.length) {{
-                    return {{ ready: false, busy, lastText }};
-                }}
-                const chosen = candidates[candidates.length - 1];
-                let dataUrl = '';
-                if (chosen.src.startsWith('data:image/')) {{
-                    dataUrl = chosen.src;
-                }} else {{
-                    try {{
-                        const resp = await fetch(chosen.src, {{ credentials: 'include' }});
-                        const blob = await resp.blob();
-                        dataUrl = await new Promise((resolve, reject) => {{
-                            const reader = new FileReader();
-                            reader.onloadend = () => resolve(String(reader.result || ''));
-                            reader.onerror = () => reject(new Error('filereader_failed'));
-                            reader.readAsDataURL(blob);
-                        }});
-                    }} catch (_e) {{
-                        const canvas = document.createElement('canvas');
-                        canvas.width = chosen.w || 1;
-                        canvas.height = chosen.h || 1;
-                        const ctx = canvas.getContext('2d');
-                        ctx.drawImage(chosen.img, 0, 0);
-                        dataUrl = canvas.toDataURL('image/png');
+                const roots = document.querySelectorAll({json.dumps(",".join(resp_sels))});
+                const candidates = [];
+                for (const root of roots) {{
+                    for (const img of root.querySelectorAll('img')) {{
+                        const src = img.currentSrc || img.src;
+                        if (!src || beforeSet.has(src) || !img.complete ||
+                            img.naturalWidth < 200 || img.naturalHeight < 200 ||
+                            img.closest('user-query, [data-message-author-role="user"], form')) continue;
+                        candidates.push(img);
                     }}
                 }}
-                return {{ ready: Boolean(dataUrl), busy, dataUrl, width: chosen.w, height: chosen.h, lastText }};
+                const lastText = (document.body.innerText || '').trim().slice(-400);
+                if (busy || !candidates.length) return {{ready:false, busy, lastText}};
+                const img = candidates.sort((a,b) =>
+                    b.naturalWidth*b.naturalHeight-a.naturalWidth*a.naturalHeight)[0];
+                const src = img.currentSrc || img.src;
+                const box = img.closest('generated-image, .generated-image-container, figure') || img.parentElement;
+                const link = box?.querySelector('a[download][href]');
+                const sources = [link?.href, img.dataset.originalSrc, img.dataset.fullSrc];
+                if (img.srcset && !img.srcset.includes('data:')) {{
+                    for (const item of img.srcset.split(',')) sources.push(item.trim().split(/\\s+/)[0]);
+                }}
+                sources.push(img.src, src);
+                const urls = [...new Set(sources.filter(Boolean).map(x => new URL(x, document.baseURI).href))];
+                return {{
+                    ready: true, busy, src,
+                    urls: urls.filter(x => !beforeSet.has(x)).slice(0, 10),
+                    width: img.naturalWidth, height: img.naturalHeight,
+                    lastText,
+                }};
             }})()
             """
 
             data_url = ""
+            img_src = ""
             saw_busy = False
             text_only_ticks = 0
             last_seen_txt = ""
             while time.monotonic() < deadline:
                 state = await cdp.eval_js(poll_img_js, timeout=30.0) or {}
-                if isinstance(state, dict) and state.get("ready") and state.get("dataUrl"):
-                    data_url = str(state["dataUrl"])
-                    break
+                if isinstance(state, dict) and state.get("ready"):
+                    data_url = str(state.get("dataUrl") or "")
+                    img_src = str(state.get("src") or "")
+                    if data_url or img_src:
+                        break
                 busy_now = bool(state.get("busy")) if isinstance(state, dict) else False
                 if busy_now:
                     saw_busy = True
@@ -1437,15 +1558,11 @@ async def _run_cdp_image_interaction(
                             text_only_ticks = 0
                 await asyncio.sleep(min(_POLL_INTERVAL_SEC, 0.5))
 
-            if not data_url or "," not in data_url:
-                raise WebCdpError(
-                    f"Timed out waiting for generated image on '{site_key}' after {effective_timeout}s.",
-                    exit_code=5,
-                    error="cdp_image_timeout",
-                )
+            if not (data_url or img_src):
+                raise WebCdpError("No generated image before deadline.", exit_code=5, error="cdp_image_timeout")
+            from .image_result import best_image
+            raw_bytes, quality = await best_image(cdp, state, guide_image_path, deadline)
 
-            _header, b64_payload = data_url.split(",", 1)
-            raw_bytes = base64.b64decode(b64_payload)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
             tmp_path.write_bytes(raw_bytes)
@@ -1457,6 +1574,7 @@ async def _run_cdp_image_interaction(
                 "site": site_key,
                 "output_path": str(out_path),
                 "bytes": len(raw_bytes),
+                "image_quality": quality,
                 "chat_url": final_url,
             }
     except WebCdpError:
