@@ -602,6 +602,18 @@ def test_koharu_launcher_config_overlay_and_restore(
     assert parsed["pipeline"]["translator"]["reasoning"] is False
     assert parsed["providers"]["openai-compatible"]["base_url"] == "http://127.0.0.1:19876/v1"
 
+    modern = (
+        '[pipeline.translation]\ntarget_language = "en"\n'
+        '[pipeline.translation.model]\nprovider = "local"\nmodel = "original"\nvision = true\n'
+    )
+    new_cfg = tomllib.loads(patch_koharu_config_toml(modern, bridge_port=19876))
+    assert "translator" not in new_cfg["pipeline"]
+    translation = new_cfg["pipeline"]["translation"]
+    assert translation["target_language"] == "zh-CN"
+    assert translation["model"] == {
+        "provider": "openai-compatible", "model": "manga-translator-bridge", "vision": True,
+    }
+
     # 2. KoharuConfigOverlay restores exact bytes on normal exit and on exception, and deletes if absent
     cfg_file = tmp_path / ".koharu" / "config.toml"
     cfg_file.parent.mkdir(parents=True, exist_ok=True)

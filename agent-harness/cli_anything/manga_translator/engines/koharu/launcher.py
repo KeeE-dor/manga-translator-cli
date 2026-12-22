@@ -228,14 +228,22 @@ def patch_koharu_config_toml(
     expected_base_url = f"http://127.0.0.1:{port}/v1"
 
     lines = text.splitlines()
-    lines = _upsert_toml_section(
-        lines,
-        "pipeline.translator",
-        {
-            "model": _toml_str(expected_model),
-            "target": _toml_str(expected_target),
-        },
-    )
+    pipeline = tomllib.loads(text).get("pipeline", {})
+    translation = pipeline.get("translation", {})
+    modern = isinstance(translation.get("model"), dict) or "target_language" in translation
+    if modern:
+        lines = _upsert_toml_section(
+            lines, "pipeline.translation", {"target_language": _toml_str(expected_target)}
+        )
+        lines = _upsert_toml_section(
+            lines, "pipeline.translation.model",
+            {"provider": _toml_str("openai-compatible"), "model": _toml_str(clean_model_id)},
+        )
+    else:
+        lines = _upsert_toml_section(
+            lines, "pipeline.translator",
+            {"model": _toml_str(expected_model), "target": _toml_str(expected_target)},
+        )
     lines = _upsert_toml_section(
         lines,
         "providers.openai-compatible",
@@ -251,12 +259,18 @@ def patch_koharu_config_toml(
     except Exception as exc:
         raise ValueError(f"Patched Koharu config.toml failed TOML validation: {exc}") from exc
 
-    tr_sec = (parsed.get("pipeline") or {}).get("translator")
-    prov_sec = (parsed.get("providers") or {}).get("openai-compatible")
-    if not isinstance(tr_sec, dict) or tr_sec.get("model") != expected_model or tr_sec.get("target") != expected_target:
-        raise ValueError(
-            "Patched Koharu config.toml failed [pipeline.translator] verification."
-        )
+    if modern:
+        tr_sec = parsed["pipeline"]["translation"]
+        model = tr_sec.get("model", {})
+        valid = (model.get("model") == clean_model_id
+                 and model.get("provider") == "openai-compatible"
+                 and tr_sec.get("target_language") == expected_target)
+    else:
+        tr_sec = parsed["pipeline"]["translator"]
+        valid = tr_sec.get("model") == expected_model and tr_sec.get("target") == expected_target
+    if not valid:
+        raise ValueError("Patched Koharu translation configuration failed verification.")
+    prov_sec = parsed["providers"]["openai-compatible"]
     if not isinstance(prov_sec, dict) or prov_sec.get("base_url") != expected_base_url:
         raise ValueError(
             "Patched Koharu config.toml failed [providers.openai-compatible] verification."
