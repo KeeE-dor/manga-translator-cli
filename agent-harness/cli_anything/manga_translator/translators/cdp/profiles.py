@@ -53,6 +53,7 @@ SITE_PROFILES: dict[str, dict[str, Any]] = {
         "response_selectors": (
             "model-response .markdown",
             "model-response message-content",
+            '[data-test-id="message-content"]',
             "message-content",
             "model-response",
             '[data-test-id*="model-response"]',

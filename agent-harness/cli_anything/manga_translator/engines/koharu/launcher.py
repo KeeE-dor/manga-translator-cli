@@ -145,6 +145,40 @@ def _toml_str(value: str) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        items = [f"{k} = {_toml_value(v)}" for k, v in value.items()]
+        return "{ " + ", ".join(items) + " }"
+    return _toml_str(str(value))
+
+
+def _section_has_key(lines: list[str], section_name: str, target_key: str) -> bool:
+    target_norm = _normalize_toml_table_name(section_name)
+    in_section = False
+    for line in lines:
+        m = _SECTION_HEADER_RE.match(line)
+        if m:
+            is_array = bool(m.group(1) and m.group(3))
+            if in_section:
+                break
+            if not is_array and _normalize_toml_table_name(m.group(2)) == target_norm:
+                in_section = True
+            continue
+        if in_section:
+            km = _KEY_ASSIGN_RE.match(line)
+            if km and _normalize_toml_key(km.group(2)) == target_key:
+                return True
+    return False
+
+
 def _upsert_toml_section(
     lines: list[str],
     section_name: str,
@@ -233,13 +267,28 @@ def patch_koharu_config_toml(
     translation = pipeline.get("translation", {})
     modern = isinstance(translation.get("model"), dict) or "target_language" in translation
     if modern:
-        lines = _upsert_toml_section(
-            lines, "pipeline.translation", {"target_language": _toml_str(expected_target)}
-        )
-        lines = _upsert_toml_section(
-            lines, "pipeline.translation.model",
-            {"provider": _toml_str("openai-compatible"), "model": _toml_str(clean_model_id)},
-        )
+        has_inline_model = _section_has_key(lines, "pipeline.translation", "model")
+        if has_inline_model:
+            merged_model = dict(translation.get("model") or {}) if isinstance(translation.get("model"), dict) else {}
+            merged_model["provider"] = "openai-compatible"
+            merged_model["model"] = clean_model_id
+            lines = _upsert_toml_section(
+                lines,
+                "pipeline.translation",
+                {
+                    "target_language": _toml_str(expected_target),
+                    "model": _toml_value(merged_model),
+                },
+            )
+        else:
+            lines = _upsert_toml_section(
+                lines, "pipeline.translation", {"target_language": _toml_str(expected_target)}
+            )
+            lines = _upsert_toml_section(
+                lines,
+                "pipeline.translation.model",
+                {"provider": _toml_str("openai-compatible"), "model": _toml_str(clean_model_id)},
+            )
     else:
         lines = _upsert_toml_section(
             lines, "pipeline.translator",

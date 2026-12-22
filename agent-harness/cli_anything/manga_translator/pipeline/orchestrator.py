@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -549,38 +551,11 @@ def _run_generic_engine_pipeline(
             stage_key = f"translate_{mode}"
             summary["stages"][stage_key] = {"ok": True, "skipped_empty": True}
 
-        # 4. Apply translations back through engine session (without touching MTU JSON)
-        applied_regions = 0
-        patch_pages = patch.get("pages") or {}
-        for pidx, blocks in page_blocks.items():
-            page_map = patch_pages.get(pidx) or {}
-            for rid, val in page_map.items():
-                if not (0 <= int(rid) < len(blocks)):
-                    continue
-                tr_text = (
-                    str(val.get("translation") or "") if isinstance(val, dict) else str(val or "")
-                )
-                _set_block_translation(blocks[int(rid)], tr_text)
-                applied_regions += 1
+        clean_inpainted_map: dict[str, Path] = {}
+        clean_inpaint_tmp_dir: Optional[Path] = None
+        inpaint_done = False
 
-        if hasattr(eng_session, "apply_translations"):
-            apply_res = eng_session.apply_translations(project, patch)
-        elif hasattr(eng_session, "write_page_blocks"):
-            for pidx, img_path in zip(indices, image_paths):
-                eng_session.write_page_blocks(img_path, page_blocks.get(pidx, []))
-            apply_res = {"ok": True, "applied_regions": applied_regions}
-        else:
-            apply_res = {"ok": True, "applied_regions": applied_regions}
-        summary["stages"]["apply"] = apply_res
-
-        if export_mtu and apply_res.get("ok", True):
-            from cli_anything.manga_translator.engines.koharu.mtu_export import export_pages
-            summary["stages"]["export_mtu"] = export_pages(
-                (path, page_blocks[idx]) for idx, path in zip(indices, image_paths)
-            )
-
-        # 5. Optional inpaint stage
-        if inpaint:
+        def _run_inpaint_stage() -> bool:
             inp_items: list[dict[str, Any]] = []
             inp_failed = 0
             for _pidx, img_path in zip(indices, image_paths):
@@ -601,7 +576,74 @@ def _run_generic_engine_pipeline(
             }
             if inp_failed > 0:
                 summary["ok"] = False
-                return summary
+                return False
+            return True
+
+        try:
+            # When exporting editable MTU artifacts with inpainting, run inpaint and capture
+            # clean inpainted backgrounds BEFORE apply_translations writes text layers.
+            if export_mtu and inpaint and hasattr(eng_session, "export_clean_inpainted_page"):
+                if not _run_inpaint_stage():
+                    return summary
+                inpaint_done = True
+                clean_inpaint_tmp_dir = Path(tempfile.mkdtemp(prefix="koharu_clean_inpaint_"))
+                for _pidx, img_path in zip(indices, image_paths):
+                    clean_path = eng_session.export_clean_inpainted_page(img_path, clean_inpaint_tmp_dir)
+                    if clean_path is not None:
+                        clean_inpainted_map[str(Path(img_path).expanduser().resolve())] = Path(clean_path)
+
+            # 4. Apply translations back through engine session (without touching MTU JSON)
+            applied_regions = 0
+            patch_pages = patch.get("pages") or {}
+            for pidx, blocks in page_blocks.items():
+                page_map = patch_pages.get(pidx) or {}
+                for rid, val in page_map.items():
+                    if not (0 <= int(rid) < len(blocks)):
+                        continue
+                    tr_text = (
+                        str(val.get("translation") or "") if isinstance(val, dict) else str(val or "")
+                    )
+                    _set_block_translation(blocks[int(rid)], tr_text)
+                    applied_regions += 1
+
+            if hasattr(eng_session, "apply_translations"):
+                apply_res = eng_session.apply_translations(project, patch)
+            elif hasattr(eng_session, "write_page_blocks"):
+                for pidx, img_path in zip(indices, image_paths):
+                    eng_session.write_page_blocks(img_path, page_blocks.get(pidx, []))
+                apply_res = {"ok": True, "applied_regions": applied_regions}
+            else:
+                apply_res = {"ok": True, "applied_regions": applied_regions}
+            summary["stages"]["apply"] = apply_res
+
+            if export_mtu and apply_res.get("ok", True):
+                if hasattr(eng_session, "export_mtu_pages"):
+                    mtu_res = eng_session.export_mtu_pages(
+                        [(path, page_blocks[idx]) for idx, path in zip(indices, image_paths)],
+                        clean_inpainted_map=clean_inpainted_map or None,
+                        rendered_output_dir=output_dir,
+                        target_lang=target_lang,
+                    )
+                else:
+                    mtu_res = {
+                        "ok": False,
+                        "written": [],
+                        "preserved": [],
+                        "inpainted_written": [],
+                        "inpainted_preserved": [],
+                        "failed_pages": [{"image_path": "", "error": "Engine session does not support MTU export"}],
+                    }
+                summary["stages"]["export_mtu"] = mtu_res
+                if isinstance(mtu_res, dict) and mtu_res.get("ok") is False:
+                    summary["ok"] = False
+
+            # 5. Optional inpaint stage
+            if inpaint and not inpaint_done:
+                if not _run_inpaint_stage():
+                    return summary
+        finally:
+            if clean_inpaint_tmp_dir is not None:
+                shutil.rmtree(clean_inpaint_tmp_dir, ignore_errors=True)
 
         # 6. Optional render stage
         if not no_render:

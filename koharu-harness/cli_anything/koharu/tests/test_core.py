@@ -394,7 +394,7 @@ def test_nested_koharu_text_and_page_coordinates() -> None:
     layer = {"kind": "block", "id": "b", "source": source, "translation": {"content": "C"}}
     [block] = extract_page_blocks({"layers": [layer]})
     assert block == {"layer_id": "b", "text": "AB", "translation": "C",
-                     "bounds": [78, 51, 98, 61]}
+                     "bounds": [78, 51, 98, 61], "angle": 90.0}
     source["transform"].append([1, 0, -5])
     assert extract_page_blocks(layer)[0]["bounds"] is None
 
@@ -547,3 +547,108 @@ def test_click_cli_json_all_subcommands(tmp_path: Path) -> None:
         dry_out = json.loads(res.output)
         assert dry_out["dry_run"] is True
         assert dry_out["arguments"]["format"] == "pdf"
+
+
+def test_koharu_path_boxes_diagnostics_and_style_extraction(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    page = {
+        "id": "page_7",
+        "size": {"width": 1000, "height": 1400},
+        "layers": [
+            {
+                "id": "layer_svg",
+                "kind": "block",
+                "source": {
+                    "content": [{"insert": "秘密の原文"}],
+                    "frame": {"path": "M 10 20 L 110 20 L 110 80 L 10 80 Z"},
+                    "transform": [[1, 0, 5], [0, 1, 10]],
+                    "direction": "horizontal",
+                    "style": {
+                        "align": "start",
+                        "chars": {"size": 18, "fill": [0, 0, 0]},
+                    },
+                },
+                "translation": {
+                    "content": "译文样式优先",
+                    "direction": "vertical",
+                    "style": {
+                        "align": "center",
+                        "chars": {
+                            "size": 28.5,
+                            "fill": [1.0, 0.0, 0.5],
+                            "stroke": [255, 255, 255],
+                            "stroke_width": 1.5,
+                        },
+                    },
+                },
+            },
+            {
+                "id": "layer_poly",
+                "kind": "block",
+                "source": {
+                    "content": "ポリゴン",
+                    "frame": {"polygon": [{"x": 20, "y": 30}, {"x": 120, "y": 30}, {"x": 120, "y": 90}]},
+                },
+                "translation": {"content": "多边形"},
+            },
+            {
+                "id": "layer_nan",
+                "kind": "block",
+                "source": {
+                    "content": "機密テキストNaN",
+                    "frame": {"box": {"bounds": {"x": float("nan"), "y": 10, "width": 50, "height": 20}}},
+                },
+                "translation": {"content": "不可泄露译文NaN"},
+            },
+            {
+                "id": "layer_oob",
+                "kind": "block",
+                "source": {
+                    "content": "機密テキストOOB",
+                    "frame": {"box": {"bounds": {"x": 1200, "y": 10, "width": 80, "height": 40}}},
+                },
+                "translation": {"content": "不可泄露译文OOB"},
+            },
+        ],
+    }
+
+    with caplog.at_level(logging.WARNING, logger="cli_anything.koharu.core.edit"):
+        blocks = extract_page_blocks(page)
+
+    assert len(blocks) == 4
+    b0, b1, b2, b3 = blocks
+
+    # SVG path + transform + translation style preferred over source
+    assert b0["bounds"] == [15.0, 30.0, 115.0, 90.0]
+    assert b0["page_size"] == [1000.0, 1400.0]
+    assert b0["direction"] == "vertical"
+    assert b0["font_size"] == 28.5
+    assert b0["fg_color"] == [255, 0, 128]
+    assert b0["bg_color"] == [255, 255, 255]
+    assert b0["stroke_width"] == 1.5
+    assert b0["alignment"] == "center"
+    assert b0["angle"] == 0.0
+    assert "bounds_issue" not in b0
+
+    # Polygon box
+    assert b1["bounds"] == [20.0, 30.0, 120.0, 90.0]
+    assert "bounds_issue" not in b1
+
+    # Non-finite box rejected without fabricating full-page bounds and without dropping translation
+    assert b2["bounds"] is None
+    assert b2["translation"] == "不可泄露译文NaN"
+    assert b2["bounds_issue"] == "missing_or_invalid"
+
+    # Out-of-bounds box flagged without dropping translation
+    assert b3["translation"] == "不可泄露译文OOB"
+    assert b3["bounds_issue"] == "out_of_bounds"
+
+    # Sanitized warnings: must include page/layer/field_type and NEVER manga text/translation
+    log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "page_7" in log_text
+    assert "layer_nan" in log_text
+    assert "layer_oob" in log_text
+    assert "機密テキスト" not in log_text
+    assert "不可泄露译文" not in log_text
+

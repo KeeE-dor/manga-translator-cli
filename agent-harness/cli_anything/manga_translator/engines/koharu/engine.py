@@ -353,16 +353,30 @@ def _convert_blocks(raw_blocks: list[dict[str, Any]], page_id: Any) -> list[Text
         if not isinstance(blk, dict):
             continue
         bounds = blk.get("bounds")
+        meta: dict[str, Any] = {
+            "layer_id": blk.get("layer_id"),
+            "page_id": page_id,
+            "bounds": bounds,
+        }
+        for key in (
+            "direction",
+            "font_size",
+            "fg_color",
+            "bg_color",
+            "stroke_width",
+            "alignment",
+            "angle",
+            "bounds_issue",
+            "page_size",
+        ):
+            if key in blk and blk[key] is not None:
+                meta[key] = blk[key]
         blocks.append(
             TextBlock(
                 text=str(blk.get("text") or ""),
                 translation=str(blk.get("translation") or ""),
                 xyxy=_bounds_to_xyxy(bounds),
-                metadata={
-                    "layer_id": blk.get("layer_id"),
-                    "page_id": page_id,
-                    "bounds": bounds,
-                },
+                metadata=meta,
             )
         )
     return blocks
@@ -569,6 +583,55 @@ class KoharuSession:
             "image_path": image_path,
             "page_id": page_id,
         }
+
+    def export_clean_inpainted_page(
+        self,
+        image_path: str,
+        dest_dir: Path,
+    ) -> Optional[Path]:
+        """Export a clean inpainted PNG BEFORE translations are applied to Koharu."""
+        page_id = self._ensure_page_id(image_path)
+        page_dir = Path(dest_dir).expanduser().resolve() / f"clean_{uuid.uuid4().hex[:10]}"
+        page_dir.mkdir(parents=True, exist_ok=True)
+        export_res = self._core["export_pages"](
+            self.client,
+            page_dir,
+            fmt="png",
+            pages=[page_id],
+        )
+        if isinstance(export_res, dict):
+            for key in ("files", "paths", "exported_files"):
+                raw_files = export_res.get(key)
+                if isinstance(raw_files, list):
+                    for item in raw_files:
+                        cand = Path(str(item))
+                        if cand.is_file():
+                            return cand.resolve()
+        png_files = sorted(page_dir.glob("*.png"))
+        if png_files:
+            return png_files[0].resolve()
+        any_files = sorted(p for p in page_dir.iterdir() if p.is_file())
+        if any_files:
+            return any_files[0].resolve()
+        return None
+
+    def export_mtu_pages(
+        self,
+        page_items: Any,
+        *,
+        clean_inpainted_map: Optional[dict[str, Path | str]] = None,
+        rendered_output_dir: Optional[Path | str] = None,
+        target_lang: str = "CHS",
+    ) -> dict[str, Any]:
+        """Delegate editable MTU export to ``engines.koharu.mtu_export.export_pages``."""
+        from .mtu_export import export_pages
+
+        return export_pages(
+            page_items,
+            clean_inpainted_map=clean_inpainted_map,
+            rendered_output_dir=rendered_output_dir,
+            target_lang=target_lang,
+        )
 
     def render_page(
         self,

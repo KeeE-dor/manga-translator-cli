@@ -187,6 +187,7 @@ from cli_anything.manga_translator.tests.cases_koharu import (
 )
 from cli_anything.manga_translator.tests.cases_koharu import (
     test_koharu_via_agent_bridge_full_lifecycle as test_koharu_via_agent_bridge_full_lifecycle,
+    test_koharu_cdp_selector_batch_accounting_mtu_export_and_toml_inline as test_koharu_cdp_selector_batch_accounting_mtu_export_and_toml_inline,
 )
 from cli_anything.manga_translator.tests.cases_pipeline import (
     test_builtin_no_render_inpaint_runs_extract_before_inpaint as test_builtin_no_render_inpaint_runs_extract_before_inpaint,
