@@ -329,7 +329,7 @@ def test_koharu_engine_bridge_and_external_pipeline(
                             outer._next_run += 1
                             run_id = outer._next_run
                             stages = list(args.get("stages") or [])
-                            if "translate" in stages:
+                            if "translate" in stages and outer.target_bridge_port:
                                 bridge_url = (
                                     f"http://127.0.0.1:{outer.target_bridge_port}/v1/chat/completions"
                                 )
@@ -378,7 +378,7 @@ def test_koharu_engine_bridge_and_external_pipeline(
                                             "id": f"layer_{pid}_0",
                                             "kind": "block",
                                             "text": "こんにちは",
-                                            "translation": "",
+                                            "translation": getattr(outer, "native_translation", ""),
                                             "bounds": [10, 20, 110, 60],
                                         }
                                     ],
@@ -451,17 +451,22 @@ def test_koharu_engine_bridge_and_external_pipeline(
     # 1. Bridge mode end-to-end (real HTTP POST from fake Koharu MCP -> KoharuOpenAiBridge -> FakeCdpTranslator)
     bridge_out = tmp_path / "out_bridge"
     with _FakeKoharuMcp(bridge_port) as fake_mcp:
+        from cli_anything.manga_translator.engines.mtu.storage import read_page_blocks
+        fake_mcp.native_translation = "Bridge output"
         res_bridge = orch_mod.run_pipeline(
             project,
             engine="koharu",
             via="cdp",
             koharu_mode="bridge",
+            export_mtu=True,
             koharu_mcp_url=fake_mcp.url,
             koharu_bridge_port=bridge_port,
             inpaint=True,
             output_dir=str(bridge_out),
         )
         assert res_bridge["ok"] is True
+        assert read_page_blocks(img1, ordered=False)[0].translation == "Bridge output"
+        Path(res_bridge["stages"]["export_mtu"]["written"][0]).unlink()
         assert res_bridge["engine"] == "koharu"
         assert res_bridge["koharu_mode"] == "bridge"
         assert res_bridge["bridge_url"] == f"http://127.0.0.1:{bridge_port}/v1"
@@ -478,6 +483,15 @@ def test_koharu_engine_bridge_and_external_pipeline(
         run_args = next(args for name, args in fake_mcp.tool_calls if name == "run")
         assert run_args["stages"] == ["detect", "recognize", "inpaint", "translate"]
 
+    with _FakeKoharuMcp(0) as native:
+        native.native_translation = "Builtin output"
+        result = orch_mod.run_pipeline(
+            project, engine="koharu", via="builtin", koharu_mcp_url=native.url,
+            export_mtu=True, no_render=True, koharu_auto_launch=False,
+        )
+        assert read_page_blocks(img1, ordered=False)[0].translation == "Builtin output"
+        Path(result["stages"]["export_mtu"]["written"][0]).unlink()
+
     # 2. External mode end-to-end (--via cmd -> extract -> cmd translate -> edit -> inpaint -> export)
     ext_out = tmp_path / "out_external"
     cmd_script = (
@@ -488,6 +502,7 @@ def test_koharu_engine_bridge_and_external_pipeline(
         res_ext = orch_mod.run_pipeline(
             project,
             engine="koharu",
+            export_mtu=True,
             via="cmd",
             translate_cmd=cmd_script,
             koharu_mode="external",
@@ -505,6 +520,14 @@ def test_koharu_engine_bridge_and_external_pipeline(
             {"op": "set_text", "layer": "layer_page_1_0", "text": "你好世界"}
         ]
         assert len(fake_mcp_ext.exports) == 1
+        from cli_anything.manga_translator.engines.koharu.mtu_export import export_pages
+
+        [block] = read_page_blocks(img1, ordered=False)
+        assert block.translation == fake_mcp_ext.edit_ops[0]["text"]
+        assert block.xyxy == (10, 20, 110, 60)
+        [dest] = res_ext["stages"]["export_mtu"]["written"]
+        assert export_pages([(img1, [])])["preserved"] == [dest]
+        assert read_page_blocks(img1, ordered=False)[0].translation == block.translation
 
     # 3. CLI pipeline run --help exposes Koharu flags
     runner = CliRunner()

@@ -201,6 +201,7 @@ def _run_generic_engine_pipeline(
     api_provider: Optional[str],
     api_model: Optional[str],
     api_base: Optional[str],
+    export_mtu: bool = False,
     koharu_mode: str = "bridge",
     koharu_bridge_port: int = 18787,
     multimodal: bool = False,
@@ -300,6 +301,7 @@ def _run_generic_engine_pipeline(
     if is_builtin_dispatch:
         builtin_summary = engine_backend.run_builtin_pipeline(
             image_paths,
+            **({"export_mtu": True} if export_mtu else {}),
             inpaint=inpaint,
             no_render=no_render,
             output_dir=output_dir,
@@ -404,6 +406,7 @@ def _run_generic_engine_pipeline(
 
         bridge_summary = engine_backend.run_bridge_pipeline(
             image_paths,
+            **({"export_mtu": True} if export_mtu else {}),
             translate_fn=_bridge_translate_fn,
             supports_continue_chat=supports_continue,
             multimodal=multimodal,
@@ -570,6 +573,12 @@ def _run_generic_engine_pipeline(
             apply_res = {"ok": True, "applied_regions": applied_regions}
         summary["stages"]["apply"] = apply_res
 
+        if export_mtu and apply_res.get("ok", True):
+            from cli_anything.manga_translator.engines.koharu.mtu_export import export_pages
+            summary["stages"]["export_mtu"] = export_pages(
+                (path, page_blocks[idx]) for idx, path in zip(indices, image_paths)
+            )
+
         # 5. Optional inpaint stage
         if inpaint:
             inp_items: list[dict[str, Any]] = []
@@ -671,6 +680,7 @@ def run_pipeline(
     koharu_mcp_url: Optional[str] = None,
     koharu_bin: Optional[str] = None,
     koharu_auto_launch: bool = True,
+    export_mtu: bool = False,
     koharu_mode: str = "bridge",
     koharu_bridge_port: int = 18787,
 ) -> dict[str, Any]:
@@ -693,6 +703,8 @@ def run_pipeline(
             pass
 
     mode = str(via or "gemlatch").strip().lower()
+    if export_mtu and (engine_key != "koharu" or mode == "agent" or (mode == "cmd" and not translate_cmd and koharu_mode == "external")):
+        raise ValueError("--export-mtu requires a synchronous Koharu translation run.")
     project_pipeline = uses_project_artifacts(engine_backend, engine_key)
     concurrent_transport = concurrent and project_pipeline and supports_concurrent(mode)
     if not concurrent_transport and mode not in {"gemlatch", "cdp", "agent", "api", "cmd", "builtin", "manual"}:
@@ -718,6 +730,7 @@ def run_pipeline(
             engine_backend=engine_backend,
             batch_pages=batch_pages,
             max_retries=max_retries,
+            export_mtu=export_mtu,
             koharu_mode=koharu_mode,
             koharu_bridge_port=koharu_bridge_port,
             koharu_bin=koharu_bin,

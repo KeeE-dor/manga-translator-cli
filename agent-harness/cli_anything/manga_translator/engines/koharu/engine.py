@@ -367,6 +367,16 @@ def _convert_blocks(raw_blocks: list[dict[str, Any]], page_id: Any) -> list[Text
     return blocks
 
 
+def _export_mtu(core, client, paths, ids):
+    from .mtu_export import export_pages
+
+    def read(page_id):
+        doc = core["get_page"](client, page_id)
+        return _convert_blocks(core["extract_page_blocks"](doc), page_id)
+
+    return export_pages((path, read(pid)) for path, pid in zip(paths, ids, strict=True))
+
+
 class KoharuSession:
     """Long-lived Koharu MCP session implementing ``contracts.protocols.EngineSession``."""
 
@@ -781,6 +791,7 @@ class KoharuEngine:
         auto_configure_bridge: Optional[bool] = None,
         koharu_bin: Optional[str] = None,
         koharu_config_path: Optional[Path] = None,
+        export_mtu: bool = False,
     ) -> dict[str, Any]:
         """Run Koharu native pipeline with a local OpenAI-compatible translation bridge."""
         if not image_paths:
@@ -898,6 +909,9 @@ class KoharuEngine:
                     },
                 }
 
+                if export_mtu:
+                    stage_summary["export_mtu"] = _export_mtu(core, client, norm_paths, target_page_ids)
+
                 if not no_render:
                     if output_dir:
                         dest_dir = Path(output_dir).expanduser().resolve()
@@ -944,6 +958,7 @@ class KoharuEngine:
         timeout_sec: int = 3600,
         auto_launch: Optional[bool] = None,
         koharu_bin: Optional[str] = None,
+        export_mtu: bool = False,
     ) -> dict[str, Any]:
         """Run Koharu's native pipeline using Koharu's own configured built-in translator."""
         if not image_paths:
@@ -1031,6 +1046,9 @@ class KoharuEngine:
                 "events_count": len(wait_res.get("events") or []),
             },
         }
+
+        if export_mtu:
+            stage_summary["export_mtu"] = _export_mtu(core, client, norm_paths, target_page_ids)
 
         if not no_render:
             if output_dir:

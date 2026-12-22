@@ -35,6 +35,7 @@ def pipeline() -> None:
 
 
 @pipeline.command("run")
+@click.option("--export-mtu", is_flag=True, help="Save editable Koharu text boxes next to original images. Existing MTU JSON is preserved.")
 @click.argument("inputs", nargs=-1, required=False)
 @click.option(
     "--engine",
@@ -166,6 +167,7 @@ def pipeline_run(
     context_size: Optional[int],
     overwrite: bool,
     koharu_mcp_url: Optional[str],
+    export_mtu: bool,
     koharu_mode: str,
     koharu_bridge_port: int,
     koharu_bin: Optional[str],
@@ -340,6 +342,7 @@ def pipeline_run(
         overwrite=overwrite,
         config_overrides=engine_overrides or None,
         koharu_mcp_url=koharu_mcp_url,
+        export_mtu=export_mtu,
         koharu_mode=koharu_mode,
         koharu_bridge_port=koharu_bridge_port,
         koharu_bin=koharu_bin,
