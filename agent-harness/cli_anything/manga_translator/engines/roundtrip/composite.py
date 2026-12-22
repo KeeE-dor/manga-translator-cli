@@ -269,14 +269,59 @@ def composite_direct_patches(
         if x1 <= x0 or y1 <= y0:
             continue
 
-        src_patch = src[y0:y1, x0:x1]
-        ret_patch = aligned[y0:y1, x0:x1].astype(np.float32)
-        ph, pw = src_patch.shape[:2]
+        # Determine paste area: for enclosed white bubbles/boxes, expand cleanly inside
+        # the connected bright interior within context_bbox_xyxy so slightly taller/wider
+        # Chinese lines from Gemini are never clipped, while never crossing the dark border.
+        ctx_raw = reg.get("context_bbox_xyxy")
+        if ctx_raw and len(ctx_raw) == 4:
+            cx0 = max(0, min(w, int(round(ctx_raw[0]))))
+            cy0 = max(0, min(h, int(round(ctx_raw[1]))))
+            cx1 = max(0, min(w, int(round(ctx_raw[2]))))
+            cy1 = max(0, min(h, int(round(ctx_raw[3]))))
+        else:
+            cx0, cy0, cx1, cy1 = x0, y0, x1, y1
 
-        src_border = _extract_border_pixels(src_patch, border=3).astype(np.float32)
+        src_tight = src[y0:y1, x0:x1]
+        src_border = _extract_border_pixels(src_tight, border=3).astype(np.float32)
         src_lum = 0.299 * src_border[:, 0] + 0.587 * src_border[:, 1] + 0.114 * src_border[:, 2]
         src_chroma = np.max(src_border, axis=1) - np.min(src_border, axis=1)
-        if float(np.median(src_lum)) >= 235.0 and float(np.median(src_chroma)) <= 15.0:
+        is_white_bubble = float(np.median(src_lum)) >= 235.0 and float(np.median(src_chroma)) <= 15.0
+
+        use_interior_mask = None
+        px0, py0, px1, py1 = x0, y0, x1, y1
+        contains_text = cx0 <= x0 and cy0 <= y0 and cx1 >= x1 and cy1 >= y1
+        if is_white_bubble and contains_text and (cx0, cy0, cx1, cy1) != (x0, y0, x1, y1):
+            ctx_src = src[cy0:cy1, cx0:cx1]
+            ctx_gray = cv2.cvtColor(ctx_src, cv2.COLOR_RGB2GRAY)
+            # Treat pixels >= 210 as bright bubble interior; dark bubble outline (< 210) acts as hard wall
+            bright = (ctx_gray >= 210).astype(np.uint8)
+            # Include tight text bbox seed pixels so dark original glyphs inside bubble stay connected
+            seed_y0, seed_y1 = y0 - cy0, y1 - cy0
+            seed_x0, seed_x1 = x0 - cx0, x1 - cx0
+            bright[seed_y0:seed_y1, seed_x0:seed_x1] = 1
+            num_labels, labels = cv2.connectedComponents(bright, connectivity=4)
+            if num_labels > 1:
+                seed_labels = set(np.unique(labels[seed_y0:seed_y1, seed_x0:seed_x1])) - {0}
+                if seed_labels:
+                    interior = np.isin(labels, list(seed_labels)).astype(np.uint8)
+                    # Erode slightly away from the dark bubble wall, then union with tight bbox
+                    eroded = cv2.erode(interior, np.ones((5, 5), dtype=np.uint8), iterations=1)
+                    eroded[seed_y0:seed_y1, seed_x0:seed_x1] = 1
+                    ys, xs = np.nonzero(eroded)
+                    if len(ys) > 0:
+                        px0 = cx0 + int(xs.min())
+                        py0 = cy0 + int(ys.min())
+                        px1 = cx0 + int(xs.max()) + 1
+                        py1 = cy0 + int(ys.max()) + 1
+                        use_interior_mask = eroded[
+                            py0 - cy0 : py1 - cy0, px0 - cx0 : px1 - cx0
+                        ].astype(np.float32)
+
+        src_patch = src[py0:py1, px0:px1]
+        ret_patch = aligned[py0:py1, px0:px1].astype(np.float32)
+        ph, pw = src_patch.shape[:2]
+
+        if is_white_bubble:
             src_bg = np.median(src_border, axis=0)
             ret_border = _extract_border_pixels(ret_patch, border=3)
             ret_border_lum = 0.299 * ret_border[:, 0] + 0.587 * ret_border[:, 1] + 0.114 * ret_border[:, 2]
@@ -288,17 +333,26 @@ def composite_direct_patches(
                 bg_weight = np.clip((patch_lum - 90.0) / 110.0, 0.0, 1.0)[..., None]
                 ret_patch = np.clip(ret_patch + delta[None, None, :] * bg_weight, 0.0, 255.0)
 
-        mask = np.zeros((ph, pw), dtype=np.float32)
-        inset = min(fp, max(0, min(ph, pw) // 4))
-        if inset > 0 and ph > 2 * inset and pw > 2 * inset:
-            mask[inset : ph - inset, inset : pw - inset] = 1.0
+        if use_interior_mask is not None:
             k = fp * 2 + 1
-            mask = cv2.GaussianBlur(mask, (k, k), 0)
+            mask = cv2.GaussianBlur(use_interior_mask, (k, k), 0)
+            # Zero out outside the connected interior so dark bubble outline is never blurred
+            mask = np.clip(mask * use_interior_mask, 0.0, 1.0)
             max_v = float(mask.max())
             if max_v > 1e-6:
                 mask = np.clip(mask / max_v, 0.0, 1.0)
         else:
-            mask[:, :] = 1.0
+            mask = np.zeros((ph, pw), dtype=np.float32)
+            inset = min(fp, max(0, min(ph, pw) // 4))
+            if inset > 0 and ph > 2 * inset and pw > 2 * inset:
+                mask[inset : ph - inset, inset : pw - inset] = 1.0
+                k = fp * 2 + 1
+                mask = cv2.GaussianBlur(mask, (k, k), 0)
+                max_v = float(mask.max())
+                if max_v > 1e-6:
+                    mask = np.clip(mask / max_v, 0.0, 1.0)
+            else:
+                mask[:, :] = 1.0
 
         alpha = mask[..., None]
         blended = np.clip(
@@ -306,6 +360,6 @@ def composite_direct_patches(
             0.0,
             255.0,
         ).astype(np.uint8)
-        out[y0:y1, x0:x1] = blended
+        out[py0:py1, px0:px1] = blended
 
     return out

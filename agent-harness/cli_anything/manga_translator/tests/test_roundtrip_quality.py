@@ -74,3 +74,38 @@ def test_roundtrip_per_page_prompt(tmp_path, monkeypatch):
     assert "45.0%" not in prompts[0] and "25.0%" not in prompts[1]
     custom = backend.export_guides(paths, tmp_path, prompt="custom")["pages"]
     assert all(Path(p["prompt_file"]).read_text().strip() == "custom" for p in custom)
+
+
+@pytest.mark.parametrize("url,code", [
+    ("https://accounts.google.com/ServiceLogin", "cdp_login_required"),
+    ("https://gemini.google.com/image", "cdp_input_not_ready"),
+])
+def test_roundtrip_input_timeout(url, code):
+    from cli_anything.manga_translator.translators.cdp.protocol import _raise_image_input_error
+    with pytest.raises(WebCdpError) as exc:
+        _raise_image_input_error("gemini", url)
+    assert exc.value.error == code
+
+
+@pytest.mark.parametrize("context", [[0,0,30,60], [30,10,60,50], [0,30,60,90], [-10,0,90,30]])
+def test_roundtrip_partial_context_preserves_text(context):
+    import numpy as np
+    from cli_anything.manga_translator.engines.roundtrip.composite import composite_direct_patches
+    src = np.full((100,100,3), 255, np.uint8)
+    returned = src.copy()
+    returned[20:40,20:40] = 0
+    region = {"bbox_xyxy":[20,20,40,40], "context_bbox_xyxy":context}
+    out = composite_direct_patches(src, returned, [region])
+    assert (out[23:37,23:37] < 200).all()
+
+
+def test_roundtrip_white_bubble_expands_inside_border():
+    import numpy as np
+    from cli_anything.manga_translator.engines.roundtrip.composite import composite_direct_patches
+    src = np.zeros((100,100,3), np.uint8)
+    src[10:70,10:70] = 255
+    returned = np.full_like(src, 255)
+    returned[25:50,25:35] = 0
+    region = {"bbox_xyxy":[20,20,40,40], "context_bbox_xyxy":[0,0,90,90]}
+    out = composite_direct_patches(src, returned, [region])
+    assert out[45,30,0] < 100 and np.array_equal(src[70:], out[70:])

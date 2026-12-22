@@ -1198,6 +1198,14 @@ def invoke_web_cdp(
     return res
 
 
+def _raise_image_input_error(site_key: str, url: str) -> None:
+    if _login_tab(site_key, {"url": url}):
+        raise WebCdpError(f"Login required on '{site_key}'. Please sign in first.",
+                          exit_code=12, error="cdp_login_required")
+    raise WebCdpError(f"Input box did not become ready on '{site_key}'.",
+                      exit_code=12, error="cdp_input_not_ready")
+
+
 async def _run_cdp_image_interaction(
     ws_url: str,
     guide_image_path: Path,
@@ -1285,17 +1293,7 @@ async def _run_cdp_image_interaction(
                 await asyncio.sleep(0.5)
             if not input_mounted:
                 cur_url = str(await cdp.eval_js("location.href") or cur_url)
-                if _is_login_url(cur_url):
-                    raise WebCdpError(
-                        f"Login required on '{site_key}' ({cur_url}). Please sign in first.",
-                        exit_code=12,
-                        error="cdp_login_required",
-                    )
-                raise WebCdpError(
-                    f"Input box did not become ready on '{site_key}' ({cur_url}).",
-                    exit_code=12,
-                    error="cdp_input_not_ready",
-                )
+                _raise_image_input_error(site_key, cur_url)
 
             # Upload guide image: try DOM.setFileInputFiles first, then ClipboardEvent('paste') fallback
             doc = await cdp.send("DOM.getDocument", {"depth": -1})
