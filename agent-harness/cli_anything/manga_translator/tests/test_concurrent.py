@@ -287,7 +287,7 @@ def test_koharu_cdp_batch_cli_routing(tmp_path, monkeypatch):
     monkeypatch.setattr(cmd_pipeline, "run_pipeline", run)
     _write_dummy_image(tmp_path / "001.png")
     args = ["--json", "pipeline", "run", str(tmp_path), "--engine", "koharu", "--via", "cdp", "--batch-pages", "3"]
-    for flags, expected in [(["--no-multimodal"], "external"), (["--koharu-mode", "bridge"], "bridge"), (["--multimodal"], "bridge")]:
+    for flags, expected in [(["--no-multimodal"], "bridge"), (["--koharu-mode", "external"], "external"), (["--koharu-mode", "bridge"], "bridge"), (["--multimodal"], "bridge")]:
         result = CliRunner().invoke(cli, args + flags)
         assert result.exit_code == 0, (result.output, result.exception)
         assert json.loads(result.stdout)["ok"]

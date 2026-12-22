@@ -73,7 +73,7 @@ def pipeline() -> None:
 @click.option("--ui-mode", default=None)
 @click.option("--gemlatch-bin", default=None)
 @click.option("--max-retries", type=int, default=3, show_default=True)
-@click.option("--batch-pages", type=click.IntRange(min=1), default=5, show_default=True, help="Maximum pages per text batch. Explicitly setting this selects Koharu CDP external mode unless --koharu-mode or multimodal is specified.")
+@click.option("--batch-pages", type=click.IntRange(min=1), default=5, show_default=True, help="Maximum pages per text batch. For Koharu CDP, use --koharu-mode external for text batching. Does not switch modes.")
 @click.option("--skip-on-refusal/--no-skip-on-refusal", default=True, show_default=True)
 @click.option("--prompt-refresh-every", type=int, default=30, show_default=True, help="Re-send guidelines/prompt every N batches (0 = first batch only).")
 @click.option("--semantic-linebreak/--no-semantic-linebreak", default=None, help="Include [BR] semantic line-break rules (defaults to config.json).")
@@ -275,10 +275,6 @@ def pipeline_run(
             )
 
     if engine.strip().lower() == "koharu":
-        if (effective_via == "cdp" and _from_cli("batch_pages")
-                and not _from_cli("koharu_mode") and not multimodal):
-            koharu_mode = "external"
-            click.echo("Koharu CDP: using external text batches (--batch-pages).", err=True)
         _ignored_koharu_opts = [
             flag
             for param_name, flag in (
@@ -291,6 +287,8 @@ def pipeline_run(
             if _from_cli(param_name)
             and not (effective_via == "cdp" and koharu_mode == "external" and param_name in {"batch_pages", "max_retries"})
         ]
+        if "--batch-pages" in _ignored_koharu_opts and effective_via == "cdp" and koharu_mode == "bridge":
+            click.echo("Koharu bridge controls page grouping. For CDP text batching use --koharu-mode external.", err=True)
         if _ignored_koharu_opts:
             click.echo(
                 f"Note: {', '.join(_ignored_koharu_opts)} ignored with --engine koharu.",
