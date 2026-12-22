@@ -385,6 +385,20 @@ def test_pipeline_run_and_wait_done_and_failed() -> None:
 
 # ── 4. Page Get, Nested Tree Block Extraction, Layer & Edit ───────────
 
+def test_nested_koharu_text_and_page_coordinates() -> None:
+    source = {
+        "frame": {"box": {"bounds": {"x": 1, "y": 2, "width": 10, "height": 20}}},
+        "transform": [[0, -1, 100], [1, 0, 50]],
+        "content": [{"insert": "A"}, {"insert": "B"}],
+    }
+    layer = {"kind": "block", "id": "b", "source": source, "translation": {"content": "C"}}
+    [block] = extract_page_blocks({"layers": [layer]})
+    assert block == {"layer_id": "b", "text": "AB", "translation": "C",
+                     "bounds": [78, 51, 98, 61]}
+    source["transform"].append([1, 0, -5])
+    assert extract_page_blocks(layer)[0]["bounds"] is None
+
+
 def test_page_get_and_recursive_extract_page_blocks() -> None:
     with FakeKoharuMcpServer() as srv:
         client = KoharuMcpClient(mcp_url=srv.url)

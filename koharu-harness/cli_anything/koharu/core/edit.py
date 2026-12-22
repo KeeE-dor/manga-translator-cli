@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from cli_anything.koharu.core.mcp_client import KoharuMcpClient, KoharuMcpError
@@ -61,6 +62,41 @@ def _is_text_block_node(node: dict[str, Any], payload: dict[str, Any]) -> bool:
     return has_text_fields and not has_children
 
 
+def _plain_text(value: Any) -> str:
+    if isinstance(value, dict):
+        value = _pick_first(value, "content", "text", "plain")
+    if isinstance(value, list):
+        return "".join(str(span.get("insert") or "") for span in value if isinstance(span, dict))
+    return "" if value is None else str(value)
+
+
+def _page_bounds(text: Any) -> list[float] | None:
+    """Koharu 0.127 stores box coordinates in the text's local frame."""
+    if not isinstance(text, dict):
+        return None
+    try:
+        box = text["frame"]["box"]["bounds"]
+        x, y, w, h = (float(box[k]) for k in ("x", "y", "width", "height"))
+        if w <= 0 or h <= 0:
+            return None
+        rows = text.get("transform", [[1, 0, 0], [0, 1, 0]])
+        if len(rows) == 2:
+            rows = [*rows, [0, 0, 1]]
+        (a, b, c), (d, e, f), (g, i, j) = rows
+        points = []
+        for u, v in ((x, y), (x+w, y), (x+w, y+h), (x, y+h)):
+            z = g*u + i*v + j
+            if not math.isfinite(z) or z == 0 or (points and (points[0][2] < 0) != (z < 0)):
+                return None
+            points.append(((a*u+b*v+c)/z, (d*u+e*v+f)/z, z))
+        if not all(math.isfinite(n) for point in points for n in point):
+            return None
+        xs, ys, _ = zip(*points)
+        return [min(xs), min(ys), max(xs), max(ys)]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def extract_page_blocks(page_payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Recursively extract normalized text blocks in reading order from a nested page tree."""
     blocks: list[dict[str, Any]] = []
@@ -81,11 +117,13 @@ def extract_page_blocks(page_payload: dict[str, Any]) -> list[dict[str, Any]]:
             text_val = _pick_first(merged, "text", "source", "ocr")
             trans_val = _pick_first(merged, "translation", "translated")
             bounds_val = _pick_first(merged, "bounds", "bbox", "rect", "box")
+            if bounds_val is None:
+                bounds_val = _page_bounds(trans_val) or _page_bounds(text_val) or _page_bounds(merged)
             blocks.append(
                 {
                     "layer_id": layer_id,
-                    "text": "" if text_val is None else str(text_val),
-                    "translation": "" if trans_val is None else str(trans_val),
+                    "text": _plain_text(text_val),
+                    "translation": _plain_text(trans_val),
                     "bounds": bounds_val,
                 }
             )
