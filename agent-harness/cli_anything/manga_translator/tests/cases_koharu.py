@@ -451,22 +451,18 @@ def test_koharu_engine_bridge_and_external_pipeline(
     # 1. Bridge mode end-to-end (real HTTP POST from fake Koharu MCP -> KoharuOpenAiBridge -> FakeCdpTranslator)
     bridge_out = tmp_path / "out_bridge"
     with _FakeKoharuMcp(bridge_port) as fake_mcp:
-        from cli_anything.manga_translator.engines.mtu.storage import read_page_blocks
         fake_mcp.native_translation = "Bridge output"
         res_bridge = orch_mod.run_pipeline(
             project,
             engine="koharu",
             via="cdp",
             koharu_mode="bridge",
-            export_mtu=True,
             koharu_mcp_url=fake_mcp.url,
             koharu_bridge_port=bridge_port,
             inpaint=True,
             output_dir=str(bridge_out),
         )
         assert res_bridge["ok"] is True
-        assert read_page_blocks(img1, ordered=False)[0].translation == "Bridge output"
-        Path(res_bridge["stages"]["export_mtu"]["written"][0]).unlink()
         assert res_bridge["engine"] == "koharu"
         assert res_bridge["koharu_mode"] == "bridge"
         assert res_bridge["bridge_url"] == f"http://127.0.0.1:{bridge_port}/v1"
@@ -487,10 +483,9 @@ def test_koharu_engine_bridge_and_external_pipeline(
         native.native_translation = "Builtin output"
         result = orch_mod.run_pipeline(
             project, engine="koharu", via="builtin", koharu_mcp_url=native.url,
-            export_mtu=True, no_render=True, koharu_auto_launch=False,
+            no_render=True, koharu_auto_launch=False,
         )
-        assert read_page_blocks(img1, ordered=False)[0].translation == "Builtin output"
-        Path(result["stages"]["export_mtu"]["written"][0]).unlink()
+        assert result["ok"] is True
 
     # 2. External mode end-to-end (--via cmd -> extract -> cmd translate -> edit -> inpaint -> export)
     ext_out = tmp_path / "out_external"
@@ -502,7 +497,6 @@ def test_koharu_engine_bridge_and_external_pipeline(
         res_ext = orch_mod.run_pipeline(
             project,
             engine="koharu",
-            export_mtu=True,
             via="cmd",
             translate_cmd=cmd_script,
             koharu_mode="external",
@@ -519,21 +513,7 @@ def test_koharu_engine_bridge_and_external_pipeline(
         assert fake_mcp_ext.edit_ops == [
             {"op": "set_text", "layer": "layer_page_1_0", "text": "你好世界"}
         ]
-        assert len(fake_mcp_ext.exports) == 2
-        # Clean inpainted export happens BEFORE edit; rendered export happens AFTER edit
-        tool_seq = [name for name, _ in fake_mcp_ext.tool_calls]
-        first_export_idx = tool_seq.index("export")
-        edit_idx = tool_seq.index("edit")
-        last_export_idx = len(tool_seq) - 1 - tool_seq[::-1].index("export")
-        assert first_export_idx < edit_idx < last_export_idx
-        from cli_anything.manga_translator.engines.koharu.mtu_export import export_pages
-
-        [block] = read_page_blocks(img1, ordered=False)
-        assert block.translation == fake_mcp_ext.edit_ops[0]["text"]
-        assert block.xyxy == (10, 20, 110, 60)
-        [dest] = res_ext["stages"]["export_mtu"]["written"]
-        assert export_pages([(img1, [])])["preserved"] == [dest]
-        assert read_page_blocks(img1, ordered=False)[0].translation == block.translation
+        assert len(fake_mcp_ext.exports) == 1
 
     # 3. CLI pipeline run --help exposes Koharu flags
     runner = CliRunner()
@@ -1364,21 +1344,16 @@ def test_agent_router_koharu_and_mtu_session_isolation(tmp_path: Path) -> None:
     assert not mtu_session.exists()
 
 
-def test_koharu_cdp_selector_batch_accounting_mtu_export_and_toml_inline(
+def test_koharu_cdp_selector_batch_accounting_and_toml_inline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression tests for Gemini React/StyleX selector, CDP batch accounting, MTU styles/mask/isolation, and inline TOML."""
-    import base64
-    import io
+    """Regression tests for Gemini React/StyleX selector, CDP batch accounting, and inline TOML."""
     import tomllib
     from types import SimpleNamespace
-    import numpy as np
-    from PIL import Image
 
-    from cli_anything.manga_translator.contracts.models import TextBlock, TranslateReply
+    from cli_anything.manga_translator.contracts.models import TranslateReply
     from cli_anything.manga_translator.engines.koharu.launcher import patch_koharu_config_toml
-    from cli_anything.manga_translator.engines.koharu.mtu_export import export_pages
     from cli_anything.manga_translator.pipeline import external_cdp as ext
     from cli_anything.manga_translator.translators.cdp.profiles import SITE_PROFILES
 
@@ -1417,157 +1392,7 @@ def test_koharu_cdp_selector_batch_accounting_mtu_export_and_toml_inline(
     assert stats["requests"] == 3
     assert set(patch_res["pages"].keys()) == set(range(8))
 
-    # 3. MTU export: styles, clean inpainted background + mask_raw, rendered-output guardrail, single-page failure isolation
-    ch_dir = tmp_path / "book_ch1"
-    ch_dir.mkdir(parents=True, exist_ok=True)
-    p1 = ch_dir / "001.jpg"
-    p2 = ch_dir / "002.png"
-    p3 = ch_dir / "003.png"
-
-    orig_im = Image.new("RGB", (200, 300), color=(255, 255, 255))
-    # Draw dark "source text" pixels in [20..80, 40..100]
-    for x in range(20, 80):
-        for y in range(40, 100):
-            orig_im.putpixel((x, y), (10, 10, 10))
-    orig_im.save(p1, format="JPEG")
-    orig_im.save(p2, format="PNG")
-    orig_im.save(p3, format="PNG")
-
-    clean_tmp = tmp_path / "clean_inpaint_tmp"
-    clean_tmp.mkdir(parents=True, exist_ok=True)
-    clean_p1 = clean_tmp / "001_clean.png"
-    Image.new("RGB", (200, 300), color=(255, 255, 255)).save(clean_p1, format="PNG")
-
-    rendered_dir = tmp_path / "rendered_out"
-    rendered_dir.mkdir(parents=True, exist_ok=True)
-    rendered_p3 = rendered_dir / "003.png"
-    Image.new("RGB", (200, 300), color=(255, 255, 255)).save(rendered_p3, format="PNG")
-
-    good_block = TextBlock(
-        text="おはよう",
-        translation="早安",
-        xyxy=(20.0, 40.0, 80.0, 100.0),
-        metadata={
-            "direction": "vertical",
-            "font_size": 26.4,
-            "fg_color": [16, 32, 48],
-            "bg_color": [250, 240, 230],
-            "stroke_width": 1.2,
-            "alignment": "center",
-            "angle": -5.5,
-        },
-    )
-    oob_block = TextBlock(
-        text="秘密",
-        translation="越界译文",
-        xyxy=(500.0, 500.0, 600.0, 600.0),
-        metadata={},
-    )
-
-    exp = export_pages(
-        [
-            (p1, [good_block]),
-            (p2, [oob_block]),
-            (p3, [good_block]),
-        ],
-        clean_inpainted_map={str(p1): clean_p1, str(p3): rendered_p3},
-        rendered_output_dir=rendered_dir,
-        target_lang="CHS",
-    )
-    assert exp["ok"] is False
-    assert len(exp["written"]) == 1
-    assert len(exp["inpainted_written"]) == 1
-    assert len(exp["failed_pages"]) == 2
-    failed_map = {item["image_path"]: item["error"] for item in exp["failed_pages"]}
-    assert str(p2.resolve()) in failed_map
-    assert "out_of_bounds" in failed_map[str(p2.resolve())]
-    assert "秘密" not in failed_map[str(p2.resolve())]
-    assert str(p3.resolve()) in failed_map
-    assert "Rejected" in failed_map[str(p3.resolve())]
-    # Guardrail: p3 must NOT have written an inpainted file
-    assert not (ch_dir / "manga_translator_work" / "inpainted" / "003_inpainted.png").exists()
-
-    # Verify p1 JSON & clean inpainted path (.jpg preserved!) & refined mask_raw
-    p1_inpainted = ch_dir / "manga_translator_work" / "inpainted" / "001_inpainted.jpg"
-    assert p1_inpainted.is_file()
-    p1_json_path = Path(exp["written"][0])
-    p1_data = json.loads(p1_json_path.read_text(encoding="utf-8"))
-    entry = p1_data[str(p1.resolve())]
-    assert entry["original_width"] == 200
-    assert entry["original_height"] == 300
-    assert entry["mask_is_refined"] is True
-    mask_bytes = base64.b64decode(entry["mask_raw"])
-    with Image.open(io.BytesIO(mask_bytes)) as mask_im:
-        assert mask_im.mode == "L"
-        assert mask_im.size == (200, 300)
-        assert np.any(np.asarray(mask_im) > 0)
-    reg = entry["regions"][0]
-    assert reg["translation"] == "早安"
-    assert reg["translation_raw"] == "早安"
-    assert reg["target_lang"] == "CHS"
-    assert reg["direction"] == "vertical"
-    assert reg["font_size"] == 26
-    assert reg["fg_colors"] == [16, 32, 48]
-    assert reg["font_color"] == "#102030"
-    assert reg["bg_colors"] == [250, 240, 230]
-    assert reg["bg_color"] == [250, 240, 230]
-    assert reg["stroke_width"] == 0.023
-    assert reg["alignment"] == "center"
-    assert reg["angle"] == -5.5
-
-    # 3b. Pixel stroke_width normalization (Koharu px -> MTU font-size ratio) & lossless .webp clean inpaint
-    webp_page = ch_dir / "004.webp"
-    webp_orig = Image.new("RGB", (200, 300), color=(240, 245, 250))
-    for x in range(30, 90):
-        for y in range(50, 110):
-            webp_orig.putpixel((x, y), (12, 24, 36))
-    webp_orig.save(webp_page, format="WEBP", lossless=True)
-
-    clean_webp = clean_tmp / "004_clean.png"
-    clean_webp_im = Image.new("RGB", (200, 300), color=(240, 245, 250))
-    clean_webp_im.putpixel((10, 10), (17, 131, 211))
-    clean_webp_im.save(clean_webp, format="PNG")
-
-    pixel_sw_block = TextBlock(
-        text="テスト",
-        translation="测试",
-        xyxy=(30.0, 50.0, 90.0, 110.0),
-        metadata={"font_size": 35, "stroke_width": 10.0},
-    )
-    ratio_clamped_block = TextBlock(
-        text="比率",
-        translation="比例",
-        xyxy=(30.0, 120.0, 90.0, 180.0),
-        metadata={"font_size": 35, "stroke_width": 0.8},
-    )
-    ratio_normal_block = TextBlock(
-        text="通常",
-        translation="正常",
-        xyxy=(30.0, 190.0, 90.0, 250.0),
-        metadata={"font_size": 35, "stroke_width": 0.25},
-    )
-    exp_webp = export_pages(
-        [(webp_page, [pixel_sw_block, ratio_clamped_block, ratio_normal_block])],
-        clean_inpainted_map={str(webp_page): clean_webp},
-        rendered_output_dir=rendered_dir,
-        target_lang="CHS",
-    )
-    assert exp_webp["ok"] is True
-    webp_json = json.loads(Path(exp_webp["written"][0]).read_text(encoding="utf-8"))
-    webp_regions = webp_json[str(webp_page.resolve())]["regions"]
-    assert webp_regions[0]["stroke_width"] == round(10.0 / 70.0, 3) == 0.143
-    assert webp_regions[0]["stroke_width"] <= 0.5
-    assert webp_regions[1]["stroke_width"] == 0.5
-    assert webp_regions[2]["stroke_width"] == 0.25
-
-    webp_inpainted = ch_dir / "manga_translator_work" / "inpainted" / "004_inpainted.webp"
-    assert webp_inpainted.is_file()
-    with Image.open(webp_inpainted) as saved_webp:
-        assert saved_webp.format == "WEBP"
-        assert saved_webp.convert("RGB").getpixel((10, 10)) == (17, 131, 211)
-        assert saved_webp.convert("RGB").getpixel((50, 70)) == (240, 245, 250)
-
-    # 4. Koharu config.toml overlay edge cases: inline table & missing [pipeline.translation.model]
+    # 3. Koharu config.toml overlay edge cases: inline table & missing [pipeline.translation.model]
     inline_toml = (
         '[pipeline.translation]\n'
         'target_language = "en"\n'

@@ -382,16 +382,6 @@ def _convert_blocks(raw_blocks: list[dict[str, Any]], page_id: Any) -> list[Text
     return blocks
 
 
-def _export_mtu(core, client, paths, ids):
-    from .mtu_export import export_pages
-
-    def read(page_id):
-        doc = core["get_page"](client, page_id)
-        return _convert_blocks(core["extract_page_blocks"](doc), page_id)
-
-    return export_pages((path, read(pid)) for path, pid in zip(paths, ids, strict=True))
-
-
 class KoharuSession:
     """Long-lived Koharu MCP session implementing ``contracts.protocols.EngineSession``."""
 
@@ -583,55 +573,6 @@ class KoharuSession:
             "image_path": image_path,
             "page_id": page_id,
         }
-
-    def export_clean_inpainted_page(
-        self,
-        image_path: str,
-        dest_dir: Path,
-    ) -> Optional[Path]:
-        """Export a clean inpainted PNG BEFORE translations are applied to Koharu."""
-        page_id = self._ensure_page_id(image_path)
-        page_dir = Path(dest_dir).expanduser().resolve() / f"clean_{uuid.uuid4().hex[:10]}"
-        page_dir.mkdir(parents=True, exist_ok=True)
-        export_res = self._core["export_pages"](
-            self.client,
-            page_dir,
-            fmt="png",
-            pages=[page_id],
-        )
-        if isinstance(export_res, dict):
-            for key in ("files", "paths", "exported_files"):
-                raw_files = export_res.get(key)
-                if isinstance(raw_files, list):
-                    for item in raw_files:
-                        cand = Path(str(item))
-                        if cand.is_file():
-                            return cand.resolve()
-        png_files = sorted(page_dir.glob("*.png"))
-        if png_files:
-            return png_files[0].resolve()
-        any_files = sorted(p for p in page_dir.iterdir() if p.is_file())
-        if any_files:
-            return any_files[0].resolve()
-        return None
-
-    def export_mtu_pages(
-        self,
-        page_items: Any,
-        *,
-        clean_inpainted_map: Optional[dict[str, Path | str]] = None,
-        rendered_output_dir: Optional[Path | str] = None,
-        target_lang: str = "CHS",
-    ) -> dict[str, Any]:
-        """Delegate editable MTU export to ``engines.koharu.mtu_export.export_pages``."""
-        from .mtu_export import export_pages
-
-        return export_pages(
-            page_items,
-            clean_inpainted_map=clean_inpainted_map,
-            rendered_output_dir=rendered_output_dir,
-            target_lang=target_lang,
-        )
 
     def render_page(
         self,
@@ -855,7 +796,6 @@ class KoharuEngine:
         auto_configure_bridge: Optional[bool] = None,
         koharu_bin: Optional[str] = None,
         koharu_config_path: Optional[Path] = None,
-        export_mtu: bool = False,
     ) -> dict[str, Any]:
         """Run Koharu native pipeline with a local OpenAI-compatible translation bridge."""
         if not image_paths:
@@ -975,9 +915,6 @@ class KoharuEngine:
                     },
                 }
 
-                if export_mtu:
-                    stage_summary["export_mtu"] = _export_mtu(core, client, norm_paths, target_page_ids)
-
                 if not no_render:
                     if output_dir:
                         dest_dir = Path(output_dir).expanduser().resolve()
@@ -1024,7 +961,6 @@ class KoharuEngine:
         timeout_sec: int = 3600,
         auto_launch: Optional[bool] = None,
         koharu_bin: Optional[str] = None,
-        export_mtu: bool = False,
     ) -> dict[str, Any]:
         """Run Koharu's native pipeline using Koharu's own configured built-in translator."""
         if not image_paths:
@@ -1112,9 +1048,6 @@ class KoharuEngine:
                 "events_count": len(wait_res.get("events") or []),
             },
         }
-
-        if export_mtu:
-            stage_summary["export_mtu"] = _export_mtu(core, client, norm_paths, target_page_ids)
 
         if not no_render:
             if output_dir:
