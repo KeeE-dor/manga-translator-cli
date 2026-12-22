@@ -77,14 +77,24 @@ def _bbox_from_lines(lines: Any) -> Optional[list[int]]:
                     continue
     if not xs or not ys:
         return None
-    return [int(round(min(xs))), int(round(min(ys))), int(round(max(xs))), int(round(max(ys)))]
+    return [
+        int(round(min(xs))),
+        int(round(min(ys))),
+        int(round(max(xs))),
+        int(round(max(ys))),
+    ]
 
 
 def _bounds_to_bbox(bounds: Any) -> Optional[list[int]]:
     if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
         try:
             vals = [float(v) for v in bounds]
-            return [int(round(vals[0])), int(round(vals[1])), int(round(vals[2])), int(round(vals[3]))]
+            return [
+                int(round(vals[0])),
+                int(round(vals[1])),
+                int(round(vals[2])),
+                int(round(vals[3])),
+            ]
         except (TypeError, ValueError):
             return None
     if isinstance(bounds, dict):
@@ -99,7 +109,12 @@ def _bounds_to_bbox(bounds: Any) -> Optional[list[int]]:
                     int(round(y + float(bounds["height"]))),
                 ]
             if "x2" in bounds and "y2" in bounds:
-                return [int(round(x)), int(round(y)), int(round(float(bounds["x2"]))), int(round(float(bounds["y2"])))]
+                return [
+                    int(round(x)),
+                    int(round(y)),
+                    int(round(float(bounds["x2"]))),
+                    int(round(float(bounds["y2"]))),
+                ]
         except (TypeError, ValueError):
             return None
     return None
@@ -116,8 +131,15 @@ def _normalize_label(raw_label: Any, has_bubble: bool) -> str:
     return "bubble" if has_bubble else "text"
 
 
-def _detect_regions_mtu(image_path: Path, img_w: int, img_h: int) -> list[dict[str, Any]]:
-    json_path = image_path.parent / "manga_translator_work" / "json" / f"{image_path.stem}_translations.json"
+def _detect_regions_mtu(
+    image_path: Path, img_w: int, img_h: int
+) -> list[dict[str, Any]]:
+    json_path = (
+        image_path.parent
+        / "manga_translator_work"
+        / "json"
+        / f"{image_path.stem}_translations.json"
+    )
     if not json_path.is_file():
         return []
     try:
@@ -167,6 +189,7 @@ def _detect_regions_mtu(image_path: Path, img_w: int, img_h: int) -> list[dict[s
             {
                 "id": idx,
                 "label": label,
+                "export_outline": item.get("export_outline"),
                 "bbox_xyxy": bbox,
                 "context_bbox_xyxy": expand_context_bbox(bbox, img_w, img_h),
                 "has_bubble": has_bubble,
@@ -189,7 +212,9 @@ def _detect_regions_koharu(
     from cli_anything.koharu.core import project as koharu_project
 
     url = str(koharu_mcp_url or "http://127.0.0.1:7878/mcp").strip()
-    client = koharu_mcp.KoharuMcpClient(url=url, timeout_sec=min(float(timeout_sec), 30.0))
+    client = koharu_mcp.KoharuMcpClient(
+        url=url, timeout_sec=min(float(timeout_sec), 30.0)
+    )
     proj = koharu_project.get_project(client)
     norm_target = str(image_path.resolve())
     page_id: Any = None
@@ -202,7 +227,8 @@ def _detect_regions_koharu(
             for k in ("path", "source_path", "file", "source", "name", "filename"):
                 val = p.get(k)
                 if isinstance(val, str) and (
-                    val == norm_target or Path(val).stem.lower() == image_path.stem.lower()
+                    val == norm_target
+                    or Path(val).stem.lower() == image_path.stem.lower()
                 ):
                     page_id = pid
                     break
@@ -225,13 +251,28 @@ def _detect_regions_koharu(
     if page_id is None:
         raise RuntimeError(f"Koharu MCP failed to resolve page ID for {image_path}")
 
-    run_res = koharu_pipeline.run_stages(client, ["detect"], target={"pages": [page_id]})
+    run_res = koharu_pipeline.run_stages(
+        client, ["detect"], target={"pages": [page_id]}
+    )
     run_id = run_res.get("run") if isinstance(run_res, dict) else None
     if run_id is not None:
         koharu_pipeline.wait_run(client, run_id, timeout_sec=float(timeout_sec))
 
     page_payload = koharu_edit.get_page(client, page_id)
     blocks = koharu_edit.extract_page_blocks(page_payload)
+
+    # The shared text adapter intentionally omits layout roles.
+    def sfx_ids(node):
+        if isinstance(node, list):
+            for child in node:
+                yield from sfx_ids(child)
+        elif isinstance(node, dict):
+            if node.get("role") == "sfx" and node.get("id") is not None:
+                yield node["id"]
+            for key in ("root", "layers", "children", "data"):
+                yield from sfx_ids(node.get(key))
+
+    sound_effects = set(sfx_ids(page_payload))
     out: list[dict[str, Any]] = []
     for idx, blk in enumerate(blocks):
         bbox = _bounds_to_bbox(blk.get("bounds"))
@@ -240,8 +281,9 @@ def _detect_regions_koharu(
         bbox = _clamp_bbox(bbox, img_w, img_h)
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             continue
-        has_bubble = bool(blk.get("has_bubble", True))
-        label = _normalize_label(blk.get("label"), has_bubble)
+        is_sfx = blk.get("layer_id") in sound_effects or blk.get("label") == "sfx"
+        has_bubble = bool(blk.get("has_bubble", not is_sfx))
+        label = _normalize_label("sfx" if is_sfx else blk.get("label"), has_bubble)
         out.append(
             {
                 "id": idx,
@@ -264,18 +306,23 @@ def detect_regions_auto(
     """Detect text/bubble regions via Koharu MCP (if available) or MTU JSON fallback."""
     det = str(detector or "auto").strip().lower()
     if det not in {"auto", "koharu", "mtu"}:
-        raise ValueError(f"Unsupported roundtrip detector '{detector}'. Expected auto, koharu, or mtu.")
+        raise ValueError(
+            f"Unsupported roundtrip detector '{detector}'. Expected auto, koharu, or mtu."
+        )
     img_path = Path(image_path).expanduser().resolve()
     img_w, img_h = _load_image_size(img_path)
 
     if det == "koharu":
-        return _detect_regions_koharu(
-            img_path,
-            img_w,
-            img_h,
-            koharu_mcp_url=koharu_mcp_url,
-            timeout_sec=timeout_sec,
-        ), "koharu"
+        return (
+            _detect_regions_koharu(
+                img_path,
+                img_w,
+                img_h,
+                koharu_mcp_url=koharu_mcp_url,
+                timeout_sec=timeout_sec,
+            ),
+            "koharu",
+        )
     if det == "mtu":
         return _detect_regions_mtu(img_path, img_w, img_h), "mtu"
 
@@ -290,59 +337,6 @@ def detect_regions_auto(
         return regions, "koharu"
     except Exception:
         return _detect_regions_mtu(img_path, img_w, img_h), "mtu"
-
-
-def _draw_red_l_corners(
-    guide: Any,
-    coverage: Any,
-    ctx_bbox: list[int],
-    *,
-    color: tuple[int, int, int] = _RED_CORNER_RGB,
-) -> int:
-    """Draw 2-4 red L-shaped corner markers in white space outside ``coverage``."""
-    h, w = guide.shape[:2]
-    cx0, cy0, cx1, cy1 = ctx_bbox
-    arm = min(22, max(10, round(min(max(1, cx1 - cx0), max(1, cy1 - cy0)) * 0.16)))
-    thick = 3
-    gap = 4
-
-    corners = [
-        (
-            (cy0 - gap - thick, cy0 - gap, cx0 - gap - thick, cx0 - gap - thick + arm),
-            (cy0 - gap - thick, cy0 - gap - thick + arm, cx0 - gap - thick, cx0 - gap),
-        ),
-        (
-            (cy0 - gap - thick, cy0 - gap, cx1 + gap + thick - arm, cx1 + gap + thick),
-            (cy0 - gap - thick, cy0 - gap - thick + arm, cx1 + gap, cx1 + gap + thick),
-        ),
-        (
-            (cy1 + gap, cy1 + gap + thick, cx0 - gap - thick, cx0 - gap - thick + arm),
-            (cy1 + gap + thick - arm, cy1 + gap + thick, cx0 - gap - thick, cx0 - gap),
-        ),
-        (
-            (cy1 + gap, cy1 + gap + thick, cx1 + gap + thick - arm, cx1 + gap + thick),
-            (cy1 + gap + thick - arm, cy1 + gap + thick, cx1 + gap, cx1 + gap + thick),
-        ),
-    ]
-
-    drawn = 0
-    for seg_h, seg_v in corners:
-        painted_any = False
-        for ry0, ry1, rx0, rx1 in (seg_h, seg_v):
-            y0 = max(0, min(h, ry0))
-            y1 = max(0, min(h, ry1))
-            x0 = max(0, min(w, rx0))
-            x1 = max(0, min(w, rx1))
-            if y1 <= y0 or x1 <= x0:
-                continue
-            free_mask = ~coverage[y0:y1, x0:x1]
-            if free_mask.any():
-                region_slice = guide[y0:y1, x0:x1]
-                region_slice[free_mask] = color
-                painted_any = True
-        if painted_any:
-            drawn += 1
-    return drawn
 
 
 def build_guide_image(
@@ -360,7 +354,8 @@ def build_guide_image(
     src = src[:, :, :3]
     h, w = src.shape[:2]
 
-    guide = np.full((h, w, 3), 255, dtype=np.uint8)
+    from .guide_markers import guide_region_kind, render_guide
+
     coverage = np.zeros((h, w), dtype=bool)
 
     normalized_regions: list[dict[str, Any]] = []
@@ -368,18 +363,23 @@ def build_guide_image(
         bbox = _clamp_bbox(reg["bbox_xyxy"], w, h)
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             continue
-        ctx_raw = reg.get("context_bbox_xyxy")
-        ctx = _clamp_bbox(ctx_raw, w, h) if ctx_raw is not None else expand_context_bbox(bbox, w, h)
+        ctx_raw = reg.get("context_bbox_xyxy", reg.get("gemini_context_bbox_xyxy"))
+        ctx = (
+            _clamp_bbox(ctx_raw, w, h)
+            if ctx_raw is not None
+            else expand_context_bbox(bbox, w, h)
+        )
         cx0, cy0, cx1, cy1 = ctx
         if cx1 > cx0 and cy1 > cy0:
-            guide[cy0:cy1, cx0:cx1] = src[cy0:cy1, cx0:cx1]
             coverage[cy0:cy1, cx0:cx1] = True
         if "has_bubble" in reg:
             has_bubble = bool(reg["has_bubble"])
         elif "open_text" in reg:
             has_bubble = not bool(reg["open_text"])
         else:
-            has_bubble = True
+            has_bubble = reg.get("label") not in {"sfx", "floating"} and reg.get(
+                "export_kind"
+            ) not in {"tight_text", "tight_sfx"}
         normalized_regions.append(
             {
                 "id": reg.get("id", idx),
@@ -388,17 +388,27 @@ def build_guide_image(
                 "context_bbox_xyxy": ctx,
                 "has_bubble": has_bubble,
                 "red_corners_drawn": 0,
+                "export_kind": reg.get("export_kind")
+                or ("bubble" if has_bubble else "tight_text"),
+                "export_outline": reg.get("export_outline"),
+                "focus_review": bool(reg.get("focus_review")),
             }
         )
 
     for reg in normalized_regions:
-        if not reg["has_bubble"]:
-            reg["red_corners_drawn"] = _draw_red_l_corners(guide, coverage, reg["context_bbox_xyxy"])
+        reg["guide_kind"] = guide_region_kind(src, reg)
+    guide, marked, skipped = render_guide(src, coverage, normalized_regions)
 
-    prompt_text = str(prompt).strip() if prompt and str(prompt).strip() else DEFAULT_ROUNDTRIP_PROMPT
+    prompt_text = (
+        str(prompt).strip()
+        if prompt and str(prompt).strip()
+        else DEFAULT_ROUNDTRIP_PROMPT
+    )
     manifest = {
         "image_size": [int(w), int(h)],
         "region_count": len(normalized_regions),
+        "marker_groups": marked,
+        "skipped_markers": skipped,
         "regions": normalized_regions,
     }
     return guide, coverage, manifest, prompt_text
