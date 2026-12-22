@@ -21,6 +21,7 @@ from typing import Any, Optional
 from cli_anything.manga_translator.engines.koharu.launcher import (
     KoharuConfigOverlay,
     ensure_koharu_ready,
+    preflight_mcp_launch,
     is_default_koharu_mcp_url,
 )
 from cli_anything.manga_translator.engines.koharu.openai_bridge import (
@@ -586,6 +587,8 @@ def run_daemon_main(config_path: Path) -> None:
         agent_controller=ctrl,
     ) as bridge:
         actual_port = bridge.port
+        if should_launch and not probe_reachable:
+            preflight_mcp_launch(client)
         with KoharuConfigOverlay(
             config_path=koharu_config_path,
             bridge_port=actual_port,

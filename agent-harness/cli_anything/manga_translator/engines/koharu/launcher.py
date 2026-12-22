@@ -6,6 +6,7 @@ import atexit
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -281,12 +282,10 @@ def patch_koharu_config_toml(
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
+    # Windows mkstemp retries PermissionError as a name collision for existing
+    # directories. Exclusive creation fails immediately on a read-only profile.
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -481,6 +480,11 @@ def _is_tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def preflight_mcp_launch(client: Any) -> None:
+    """Check the desktop listener before touching any config or starting a process."""
+    _check_mcp_bind(*_extract_mcp_host_port(client))
+
+
 def _check_mcp_bind(host: str, port: int) -> None:
     """Match the IPv4 loopback listener used by Koharu Desktop 0.127.2."""
     if host not in {"127.0.0.1", "localhost"} or port != DEFAULT_KOHARU_MCP_PORT:
@@ -581,7 +585,7 @@ def ensure_koharu_ready(
 
     host, port = _extract_mcp_host_port(mcp_client)
     if not reachable:
-        _check_mcp_bind(host, port)
+        preflight_mcp_launch(mcp_client)
 
     resolved_bin = (
         _resolve_candidate_binary(koharu_bin)

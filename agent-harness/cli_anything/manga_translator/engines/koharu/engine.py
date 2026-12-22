@@ -26,6 +26,7 @@ from cli_anything.manga_translator.engines.koharu.agent_daemon import (
 from cli_anything.manga_translator.engines.koharu.launcher import (
     KoharuConfigOverlay,
     ensure_koharu_ready,
+    preflight_mcp_launch,
     is_default_koharu_mcp_url,
 )
 from cli_anything.manga_translator.engines.koharu.openai_bridge import (
@@ -854,6 +855,8 @@ class KoharuEngine:
                 "config_restored": False,
             }
 
+            if should_launch and not probe_reachable:
+                preflight_mcp_launch(client)
             with KoharuConfigOverlay(
                 config_path=koharu_config_path,
                 bridge_port=eff_port,
