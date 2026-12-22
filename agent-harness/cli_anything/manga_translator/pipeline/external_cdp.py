@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from cli_anything.manga_translator.translators.cdp.profiles import WebCdpError
+
 from cli_anything.manga_translator.core.manifest import parse_patch_text
 from cli_anything.manga_translator.translators.prompt_kit import (
     _build_task_prompt,
@@ -26,9 +28,10 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
         "elapsed_ms": 0,
         "batches": total,
         "requests": 0,
+        "transient_failures": 0,
     }
 
-    def send(group, index, retry):
+    def send(group, index, retry, retries_left):
         prompt = _build_task_prompt(
             build_batch_payload(group),
             target_lang=target_lang,
@@ -39,8 +42,16 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
             is_retry=retry,
             include_guidelines=True,
         )
-        reply = translator.send_batch(prompt, timeout_sec=timeout)
         stats["requests"] += 1
+        try:
+            reply = translator.send_batch(prompt, timeout_sec=timeout)
+        except WebCdpError as exc:
+            if exc.error not in {"cdp_timeout", "cdp_connection_error", "cdp_no_response", "cdp_incomplete", "cdp_thinking_stall"}:
+                raise
+            if not retries_left:
+                raise
+            stats["transient_failures"] += 1
+            return
         stats["elapsed_ms"] += reply.elapsed_ms
         stats["provider"] = reply.provider or "cdp"
         text = extract_translation_block({"summary": reply.text}) or reply.text
@@ -56,7 +67,7 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
     for offset in range(0, len(pages), limit):
         group = {page: rows[page] for page in pages[offset : offset + limit]}
         index = offset // limit + 1
-        send(group, index, False)
+        send(group, index, False, max_retries > 0)
         for page, items in group.items():
             for attempt in range(max(0, int(max_retries)) + 1):
                 missing = [row for row in items if row[0] not in translated.get(page, {})]
@@ -64,5 +75,5 @@ def translate_pages(translator, rows, *, batch_pages, max_retries, target_lang, 
                     break
                 if attempt >= max_retries:
                     raise ValueError(f"CDP missing translations on page {page}: {[r[0] for r in missing]}")
-                send({page: missing}, index, True)
+                send({page: missing}, index, True, attempt + 1 < max_retries)
     return {"pages": translated, "dedup": {}}, stats

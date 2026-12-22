@@ -72,7 +72,7 @@ def pipeline() -> None:
 @click.option("--ui-mode", default=None)
 @click.option("--gemlatch-bin", default=None)
 @click.option("--max-retries", type=int, default=3, show_default=True)
-@click.option("--batch-pages", type=int, default=5, show_default=True, help="Maximum pages per batch. Koharu CDP external mode groups extracted pages before sending.")
+@click.option("--batch-pages", type=click.IntRange(min=1), default=5, show_default=True, help="Maximum pages per text batch. Explicitly setting this selects Koharu CDP external mode unless --koharu-mode or multimodal is specified.")
 @click.option("--skip-on-refusal/--no-skip-on-refusal", default=True, show_default=True)
 @click.option("--prompt-refresh-every", type=int, default=30, show_default=True, help="Re-send guidelines/prompt every N batches (0 = first batch only).")
 @click.option("--semantic-linebreak/--no-semantic-linebreak", default=None, help="Include [BR] semantic line-break rules (defaults to config.json).")
@@ -273,6 +273,10 @@ def pipeline_run(
             )
 
     if engine.strip().lower() == "koharu":
+        if (effective_via == "cdp" and _from_cli("batch_pages")
+                and not _from_cli("koharu_mode") and not multimodal):
+            koharu_mode = "external"
+            click.echo("Koharu CDP: using external text batches (--batch-pages).", err=True)
         _ignored_koharu_opts = [
             flag
             for param_name, flag in (

@@ -237,3 +237,59 @@ def test_external_cdp_batches_and_retries_missing_only(monkeypatch):
     assert calls == [[2, 3, 4, 5, 6], [4], [7]]
     assert set(patch["pages"]) == set(range(2, 8))
     assert stats["requests"] == 3
+
+
+def test_external_cdp_disconnect_falls_back_but_login_stops(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from cli_anything.manga_translator.pipeline import external_cdp as ext
+
+    monkeypatch.setattr(ext, "load_prompt_instructions", lambda _: "")
+    monkeypatch.setattr(ext, "_build_task_prompt", lambda batch, **kw: batch["pages"])
+    calls = []
+
+    def send(group, **kwargs):
+        calls.append(list(group))
+        if len(group) > 1:
+            raise ext.WebCdpError("failed", error=reason)
+        return TranslateReply(text=f"#P{next(iter(group))}\n0\tok")
+
+    def run(retries):
+        return ext.translate_pages(
+            SimpleNamespace(send_batch=send), {2: [(0, "a")], 4: [(0, "b")]},
+            batch_pages=2, max_retries=retries, target_lang="CHS", prompt_file=None, timeout=30,
+        )
+
+    reason = "cdp_connection_error"
+    patch, stats = run(1)
+    assert calls == [[2, 4], [2], [4]]
+    assert stats["transient_failures"] == 1 and stats["requests"] == 3
+    assert set(patch["pages"]) == {2, 4}
+    for reason, retries in [("cdp_login_required", 3), ("cdp_rate_limited", 3), ("cdp_timeout", 0)]:
+        calls.clear()
+        with pytest.raises(ext.WebCdpError):
+            run(retries)
+        assert calls == [[2, 4]]
+
+
+def test_koharu_cdp_batch_cli_routing(tmp_path, monkeypatch):
+    import json
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.cli import cli
+    from cli_anything.manga_translator.cli import cmd_pipeline
+
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "stages": {}}
+
+    monkeypatch.setattr(cmd_pipeline, "run_pipeline", run)
+    _write_dummy_image(tmp_path / "001.png")
+    args = ["--json", "pipeline", "run", str(tmp_path), "--engine", "koharu", "--via", "cdp", "--batch-pages", "3"]
+    for flags, expected in [(["--no-multimodal"], "external"), (["--koharu-mode", "bridge"], "bridge"), (["--multimodal"], "bridge")]:
+        result = CliRunner().invoke(cli, args + flags)
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert json.loads(result.stdout)["ok"]
+        assert calls[-1]["koharu_mode"] == expected
+        assert calls[-1]["batch_pages"] == 3
