@@ -293,3 +293,21 @@ def test_koharu_cdp_batch_cli_routing(tmp_path, monkeypatch):
         assert json.loads(result.stdout)["ok"]
         assert calls[-1]["koharu_mode"] == expected
         assert calls[-1]["batch_pages"] == 3
+
+
+def test_koharu_denied_port_fails_before_launch(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from cli_anything.manga_translator.engines.koharu import launcher
+
+    class Denied(launcher.socket.socket):
+        def bind(self, address):
+            assert address == ("127.0.0.1", 7878)
+            raise PermissionError(10013, "denied")
+
+    monkeypatch.setattr(launcher.socket, "socket", Denied)
+    monkeypatch.setattr(launcher, "_probe_koharu_mcp", lambda *args: (False, False, [], "offline"))
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    with pytest.raises(RuntimeError, match="7878.*10013"):
+        launcher.ensure_koharu_ready(SimpleNamespace(mcp_url="http://localhost:7878/mcp"), [])
+    launcher._check_mcp_bind("localhost", 18000)

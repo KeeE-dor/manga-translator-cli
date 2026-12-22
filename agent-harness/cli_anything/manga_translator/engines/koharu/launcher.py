@@ -481,6 +481,26 @@ def _is_tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def _check_mcp_bind(host: str, port: int) -> None:
+    """Match the IPv4 loopback listener used by Koharu Desktop 0.127.2."""
+    if host not in {"127.0.0.1", "localhost"} or port != DEFAULT_KOHARU_MCP_PORT:
+        return
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError as exc:
+        code = getattr(exc, "winerror", None) or exc.errno
+        if isinstance(exc, PermissionError) or code == 10013:
+            reason = "bind denied; check Windows excluded TCP port ranges and local permissions"
+        else:
+            reason = "bind failed; check for another listener or a starting Koharu instance"
+        raise RuntimeError(
+            f"Koharu MCP 127.0.0.1:{port} {reason} (OS error {code}). "
+            "Koharu Desktop 0.127.2 uses port 7878 in both bridge and external modes. "
+            "Changing --koharu-mcp-url alone cannot move its listener."
+        ) from exc
+
+
 def _stop_local_koharu(host: str, port: int, wait_timeout_sec: float = 10.0) -> None:
     if host not in {"127.0.0.1", "localhost"}:
         return
@@ -559,6 +579,10 @@ def ensure_koharu_ready(
             "page_count": len(page_ids),
         }
 
+    host, port = _extract_mcp_host_port(mcp_client)
+    if not reachable:
+        _check_mcp_bind(host, port)
+
     resolved_bin = (
         _resolve_candidate_binary(koharu_bin)
         if koharu_bin is not None
@@ -570,7 +594,6 @@ def ensure_koharu_ready(
             "set the KOHARU_BIN environment variable, or pass --koharu-bin <path>."
         )
 
-    host, port = _extract_mcp_host_port(mcp_client)
     restarted = False
     if restart_for_config and reachable and host in {"127.0.0.1", "localhost"}:
         _stop_local_koharu(host, port, wait_timeout_sec=10.0)
@@ -587,12 +610,14 @@ def ensure_koharu_ready(
     launch_env = dict(os.environ)
     if not launch_env.get("HF_ENDPOINT"):
         launch_env["HF_ENDPOINT"] = "https://hf-mirror.com"
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=launch_env,
-    )
+    # Keep diagnostics local. Never copy raw app output into CLI JSON.
+    with tempfile.NamedTemporaryFile(prefix="koharu-start-", suffix=".log", delete=False) as log:
+        try:
+            process = subprocess.Popen(
+                cmd, stdout=log, stderr=subprocess.STDOUT, env=launch_env,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"Cannot launch Koharu at {resolved_bin}: {exc}") from exc
 
     deadline = time.monotonic() + float(startup_timeout_sec)
     expected_pages = 1 if abs_image_paths else 0
@@ -612,6 +637,7 @@ def ensure_koharu_ready(
                     "restarted": restarted,
                     "opened_via_cli": bool(abs_image_paths),
                     "koharu_bin": str(resolved_bin),
+                    "startup_log": log.name,
                     "page_count": cur_count,
                 }
             if cur_count > 0:
@@ -625,8 +651,15 @@ def ensure_koharu_ready(
                         "restarted": restarted,
                         "opened_via_cli": bool(abs_image_paths),
                         "koharu_bin": str(resolved_bin),
+                        "startup_log": log.name,
                         "page_count": cur_count,
                     }
+        exit_code = process.poll()
+        if exit_code and not r:
+            raise RuntimeError(
+                f"Koharu exited with code {exit_code} before MCP was ready at {host}:{port}. "
+                f"Startup log: {log.name}"
+            )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -634,7 +667,8 @@ def ensure_koharu_ready(
 
     raise TimeoutError(
         f"Timed out after {startup_timeout_sec:.1f}s waiting for Koharu MCP project to become ready "
-        f"(last error: {last_err or 'project not open'})."
+        f"at {host}:{port} (MCP reachable={r}, project open={p_open}, last error: {last_err or 'no pages'}). "
+        f"Startup log: {log.name}"
     )
 
 
