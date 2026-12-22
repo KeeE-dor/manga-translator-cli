@@ -246,7 +246,7 @@ def test_roundtrip_pipeline_cdp_mock_and_manual_cli(tmp_path: Path, monkeypatch:
                         "height": 640,
                         "lastText": "",
                     }
-                elif "srcs" in expr:
+                elif "return srcs" in expr or "Array.from(document.querySelectorAll('img'))" in expr:
                     val = []
                 else:
                     val = True
@@ -310,7 +310,7 @@ def test_roundtrip_pipeline_cdp_mock_and_manual_cli(tmp_path: Path, monkeypatch:
         )
         assert res_cdp.exit_code == 0, res_cdp.output
         payload_cdp = json.loads(res_cdp.output)
-        assert payload_cdp["ok"] is True
+        assert payload_cdp["ok"] is True, payload_cdp
         assert payload_cdp["engine"] == "roundtrip"
         assert payload_cdp["via"] == "cdp"
         assert payload_cdp["applied"] == 1
